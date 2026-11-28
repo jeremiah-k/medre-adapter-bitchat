@@ -299,3 +299,27 @@ class TestEncoding:
             "type": "radio_state",
         }
         assert json.loads(encode_shutdown()) == {"v": 1, "type": "shutdown"}
+
+
+@pytest.mark.parametrize(
+    "frame",
+    [
+        {"v": True, "type": "error"},
+        {"v": 1.0, "type": "error"},
+        {"v": 1, "type": []},
+        {"v": 1, "type": "send_result", "request_id": "r", "state": []},
+        {"v": 1, "type": "goodbye", "reason": {}, "radio_released": True},
+    ],
+)
+def test_malformed_discriminators_are_protocol_errors(frame: dict) -> None:
+    with pytest.raises(BitchatProtocolError):
+        parse_line(json.dumps(frame))
+
+
+def test_decoder_recursion_failure_is_protocol_error(monkeypatch) -> None:
+    def reject_depth(line: str) -> None:
+        raise RecursionError("decoder nesting limit")
+
+    monkeypatch.setattr(protocol.json, "loads", reject_depth)
+    with pytest.raises(BitchatProtocolError):
+        parse_line('{"v":1,"type":"error"}')

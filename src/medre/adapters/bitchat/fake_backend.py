@@ -278,6 +278,16 @@ class FakeBackend:
             )
             return
 
+        if self.send_state in ("invalid", "too_large", "overflow"):
+            self.emit(
+                {
+                    "type": "send_result",
+                    "request_id": request_id,
+                    "state": self.send_state,
+                }
+            )
+            return
+
         self._sends_seen += 1
         timestamp_ms = int(time.time() * 1000)
         key = self.stable_key(self.peer_id, timestamp_ms, text)

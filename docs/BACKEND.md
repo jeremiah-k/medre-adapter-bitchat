@@ -32,8 +32,8 @@ cd ~/dev/bitchat/witchat-headless
 git checkout f96e7366ca0e3d4c94a65e8815796942cf7bacfc
 cargo build --locked
 # binary: target/debug/witchat
-witchat --headless-mesh            # advertise + scan (both roles)
-witchat --headless-mesh --no-advertise   # central-only
+./target/debug/witchat --headless-mesh            # advertise + scan (both roles)
+./target/debug/witchat --headless-mesh --no-advertise   # central-only
 ```
 
 The adapter's default `backend_command` for

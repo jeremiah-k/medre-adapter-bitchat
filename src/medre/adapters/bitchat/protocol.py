@@ -246,11 +246,11 @@ def parse_line(line: str) -> ParsedBackendFrame:
         )
     try:
         raw = json.loads(line)
-    except (json.JSONDecodeError, ValueError) as exc:
+    except (ValueError, RecursionError) as exc:
         raise BitchatProtocolError(f"malformed JSON from backend: {exc}") from exc
     if not isinstance(raw, dict):
         raise BitchatProtocolError("backend frame must be a JSON object")
-    if raw.get("v") != PROTOCOL_VERSION:
+    if type(raw.get("v")) is not int or raw["v"] != PROTOCOL_VERSION:
         raise BitchatProtocolError(
             f"backend frame has missing or unsupported protocol version "
             f"{raw.get('v')!r}"
@@ -264,7 +264,7 @@ def parse_line(line: str) -> ParsedBackendFrame:
         "goodbye": _parse_goodbye,
         "error": _parse_error,
     }
-    parser = parsers.get(frame_type)
+    parser = parsers.get(frame_type) if isinstance(frame_type, str) else None
     if parser is None:
         raise BitchatProtocolError(f"unknown backend frame type {frame_type!r}")
     return parser(raw)
@@ -331,7 +331,7 @@ def _parse_message(raw: dict[str, Any]) -> MessageEvent:
     if not isinstance(text, str):
         raise BitchatProtocolError("message text must be a string")
     provenance = raw.get("provenance")
-    if provenance not in MESSAGE_PROVENANCE_VALUES:
+    if not isinstance(provenance, str) or provenance not in MESSAGE_PROVENANCE_VALUES:
         raise BitchatProtocolError(
             f"message provenance must be one of {MESSAGE_PROVENANCE_VALUES}, "
             f"got {provenance!r}"
@@ -362,7 +362,7 @@ def _parse_send_result(raw: dict[str, Any]) -> SendResult:
     if not isinstance(request_id, str) or not request_id:
         raise BitchatProtocolError("send_result request_id must be a non-empty string")
     state = raw.get("state")
-    if state not in SEND_RESULT_STATES:
+    if not isinstance(state, str) or state not in SEND_RESULT_STATES:
         raise BitchatProtocolError(
             f"send_result state must be one of {sorted(SEND_RESULT_STATES)}, "
             f"got {state!r}"
@@ -387,7 +387,7 @@ def _parse_send_result(raw: dict[str, Any]) -> SendResult:
 
 def _parse_goodbye(raw: dict[str, Any]) -> Goodbye:
     reason = raw.get("reason")
-    if reason not in GOODBYE_REASONS:
+    if not isinstance(reason, str) or reason not in GOODBYE_REASONS:
         raise BitchatProtocolError(
             f"goodbye reason must be one of {sorted(GOODBYE_REASONS)}, got {reason!r}"
         )

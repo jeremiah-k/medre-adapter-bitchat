@@ -27,7 +27,7 @@ BITCHAT_KEY_PREFIX: Final[str] = "bitchat.pub.v1:"
 """Prefix marking a Witchat headless public-message stable key."""
 
 _KEY_RE = re.compile(
-    r"^bitchat\.pub\.v1:(?P<sender>[0-9a-f]+):(?P<ts>\d+):(?P<digest>[0-9a-f]{64})$"
+    r"^bitchat\.pub\.v1:(?P<sender>[0-9a-f]+):(?P<ts>[0-9]+):(?P<digest>[0-9a-f]{64})$"
 )
 
 
@@ -78,11 +78,20 @@ def parse_message_key(key: object) -> KeyComponents | None:
     """
     if not isinstance(key, str):
         return None
-    match = _KEY_RE.match(key)
+    match = _KEY_RE.fullmatch(key)
     if match is None:
+        return None
+    timestamp = match.group("ts")
+    if len(timestamp) > 20:
+        return None
+    try:
+        timestamp_ms = int(timestamp)
+    except ValueError:
+        return None
+    if timestamp_ms > 2**64 - 1:
         return None
     return KeyComponents(
         sender=match.group("sender"),
-        timestamp_ms=int(match.group("ts")),
+        timestamp_ms=timestamp_ms,
         body_digest=match.group("digest"),
     )
