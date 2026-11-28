@@ -8,7 +8,8 @@ green:
 - The binary location comes from ``BITCHAT_BACKEND_BIN`` (default: the
   documented build path in ``docs/BACKEND.md``).
 - A radio-idle check runs first: if the single-instance lock is held or
-  the controller is busy (``ready=false``) the tests skip cleanly.
+  the controller stays busy (``ready=false`` past the warm-up poll) the
+  tests skip cleanly.
 - The binary being absent skips cleanly.
 - No send is attempted unless the radio reports ready: a real radio is
   never driven by a default test run.
@@ -24,6 +25,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import time
 from pathlib import Path
 
 import pytest
@@ -35,6 +37,13 @@ from medre.adapters.bitchat.transport import BitchatSubprocessTransport
 pytestmark = pytest.mark.bitchat_real
 
 _logger = logging.getLogger("test.bitchat_real")
+
+# Seconds the radio-idle check polls the backend's live snapshot before
+# treating a not-ready radio as a busy controller. The first snapshot
+# after hello can still show the BLE scan warming up, most often when
+# this fixture starts moments after another backend released the
+# controller.
+RADIO_WARMUP_BUDGET = 10.0
 
 
 def _backend_binary() -> Path:
@@ -86,6 +95,8 @@ async def radio_idle_transport(backend_command):
         await transport.start(startup_timeout=10.0)
     except BitchatConnectionError as exc:
         await _force_stop(transport)
+        if not exc.transient:
+            raise
         pytest.skip(
             f"real backend did not start cleanly: {exc}; the Witchat "
             "single-instance lock may be held by another witchat copy on "
@@ -93,6 +104,10 @@ async def radio_idle_transport(backend_command):
         )
     try:
         state = transport.radio_state
+        deadline = time.monotonic() + RADIO_WARMUP_BUDGET
+        while (state is None or not state.ready) and time.monotonic() < deadline:
+            await asyncio.sleep(0.25)
+            state = transport.radio_state
         if state is None or not state.ready:
             reason = state.reason if state is not None else "no radio_state"
             await _force_stop(transport)
