@@ -1,0 +1,428 @@
+"""Witchat headless public-mesh v1 newline-delimited JSON protocol.
+
+This module is the adapter's single owner of the wire contract documented
+in the pinned Witchat checkout (``docs/HEADLESS.md`` at the revision
+recorded in ``docs/BACKEND.md``). It is pure: no I/O, no asyncio, no
+process ownership — :mod:`~medre.adapters.bitchat.transport` drives the
+subprocess and uses these helpers at the byte boundary.
+
+Every line in both directions is one JSON object with a ``"v"`` field.
+Protocol version 1. Unknown types, missing or wrong ``v``, malformed
+JSON, invalid UTF-8, and oversized lines are refused here as
+:class:`BitchatProtocolError` — the backend answers refused input with an
+``error`` event and never crashes on bad input, and the adapter mirrors
+that honesty by never guessing an unknown frame's meaning.
+
+Send-result states (closed vocabulary from the contract):
+
+=====================  =====================================================
+state                  meaning
+=====================  =====================================================
+``queued``             admitted to the outbound lane; nothing proved yet
+``sent_local``         every frame completed a local write or notify on at
+                       least one common link generation; ``links`` gives
+                       the link IDs
+``partial``            some frames completed or may have been written with
+                       no common link generation confirmed for all of them
+``uncertain``          shutdown or writer failure prevented a terminal BLE
+                       result
+``no_link``            no link writer took any frame
+``no_radio``           no radio attached at all
+``overflow``           all 16 send slots in use or the outbound queue full
+``too_large``          body over 32 KiB; not admitted
+``invalid``            empty body; not admitted
+=====================  =====================================================
+"""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass, field
+from typing import Any
+
+from medre.adapters.bitchat.errors import BitchatProtocolError
+from medre.adapters.bitchat.limits import MAX_STDIN_LINE_BYTES, PROTOCOL_VERSION
+
+__all__ = [
+    "ADMISSION_REFUSED_STATES",
+    "GOODBYE_REASONS",
+    "HelloInfo",
+    "MESSAGE_PROVENANCE_VALUES",
+    "MessageEvent",
+    "ParsedBackendFrame",
+    "PROVENANCE_GOSSIP",
+    "PROVENANCE_LIVE",
+    "RadioState",
+    "SEND_RESULT_STATES",
+    "SendResult",
+    "TERMINAL_SEND_STATES",
+    "Goodbye",
+    "ErrorEvent",
+    "encode_radio_state_request",
+    "encode_send_public",
+    "encode_shutdown",
+    "parse_line",
+]
+
+PROVENANCE_LIVE = "live"
+PROVENANCE_GOSSIP = "gossip"
+MESSAGE_PROVENANCE_VALUES = (PROVENANCE_LIVE, PROVENANCE_GOSSIP)
+
+#: States that end one send. ``queued`` is deliberately absent: it is an
+#: intermediate admission fact, never a terminal result.
+TERMINAL_SEND_STATES = frozenset(
+    {
+        "sent_local",
+        "partial",
+        "uncertain",
+        "no_link",
+        "no_radio",
+        "overflow",
+        "too_large",
+        "invalid",
+    }
+)
+
+#: States where the backend refused admission outright — the send never
+#: entered the outbound lane, so no message key is carried.
+ADMISSION_REFUSED_STATES = frozenset({"overflow", "too_large", "invalid"})
+
+SEND_RESULT_STATES = frozenset(TERMINAL_SEND_STATES | {"queued"})
+
+GOODBYE_REASONS = frozenset(
+    {"eof", "requested", "interrupt", "input_failed", "output_failed"}
+)
+
+
+# ---------------------------------------------------------------------------
+# Backend frames (stdout)
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class HelloInfo:
+    """First backend line: protocol, node identity, and mode."""
+
+    protocol: int
+    app_version: str
+    peer_id: str
+    nickname: str | None
+    identity_path: str | None
+    advertise: bool | None
+
+
+@dataclass(frozen=True, slots=True)
+class RadioState:
+    """Honest radio readiness snapshot.
+
+    ``ready`` distinguishes a working idle radio from a controller or
+    registration failure; ``reason`` carries the current status or failure
+    detail. ``advertising_error`` survives scan recovery, per the contract.
+    """
+
+    ready: bool
+    reason: str | None
+    advertising: bool | None
+    advertising_error: str | None
+    links: tuple[str, ...]
+    link_ids: tuple[str, ...]
+    neighbors: tuple[str, ...]
+    stats: dict[str, int] = field(default_factory=dict)
+
+
+@dataclass(frozen=True, slots=True)
+class MessageEvent:
+    """One public text received.
+
+    ``key`` is the backend's stable native key; ``provenance`` is ``gossip``
+    when the packet or any reassembled fragment carried the replay marker,
+    ``live`` otherwise; ``verified`` is ``True``/``False`` when the
+    authorship check ran and ``None`` when the router had no verified peer
+    key.
+    """
+
+    key: str
+    peer_id: str
+    display_name: str | None
+    timestamp_ms: int
+    text: str
+    provenance: str
+    verified: bool | None
+    ingress: str | None
+    hops_left: int | None
+
+
+@dataclass(frozen=True, slots=True)
+class SendResult:
+    """One send result correlated by ``request_id``.
+
+    A send that entered the outbound lane carries its message ``key``
+    through its terminal result.
+    """
+
+    request_id: str
+    state: str
+    key: str | None
+    links: tuple[str, ...]
+    links_per_frame: tuple[tuple[str, ...], ...]
+
+
+@dataclass(frozen=True, slots=True)
+class Goodbye:
+    """Last backend line; ``radio_released`` proves the radio handback."""
+
+    reason: str
+    radio_released: bool
+    os_held_links: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class ErrorEvent:
+    """Refused input: ``reason`` and the ``request_id`` when one was given."""
+
+    reason: str | None
+    request_id: str | None
+
+
+ParsedBackendFrame = (
+    HelloInfo | RadioState | MessageEvent | SendResult | Goodbye | ErrorEvent
+)
+
+
+# ---------------------------------------------------------------------------
+# Controller frames (stdin)
+# ---------------------------------------------------------------------------
+
+
+def encode_send_public(request_id: str, text: str) -> str:
+    """Encode one ``send_public`` request line.
+
+    Raises :class:`BitchatProtocolError` when the serialized line would
+    exceed the backend's stdin bound: the backend refuses oversized lines
+    with an ``error`` event, so refusing locally with the same honesty
+    keeps the request off the wire.
+    """
+    line = _encode(
+        {
+            "v": PROTOCOL_VERSION,
+            "type": "send_public",
+            "request_id": request_id,
+            "text": text,
+        }
+    )
+    if len(line.encode("utf-8")) + 1 > MAX_STDIN_LINE_BYTES:
+        raise BitchatProtocolError(
+            "send_public line exceeds the backend stdin bound of "
+            f"{MAX_STDIN_LINE_BYTES} bytes; refusing before submission"
+        )
+    return line
+
+
+def encode_radio_state_request() -> str:
+    """Encode an on-demand ``radio_state`` request line."""
+    return _encode({"v": PROTOCOL_VERSION, "type": "radio_state"})
+
+
+def encode_shutdown() -> str:
+    """Encode the ``shutdown`` command line."""
+    return _encode({"v": PROTOCOL_VERSION, "type": "shutdown"})
+
+
+# ---------------------------------------------------------------------------
+# Parsing
+# ---------------------------------------------------------------------------
+
+
+def parse_line(line: str) -> ParsedBackendFrame:
+    """Parse one backend stdout line into a typed frame.
+
+    Raises :class:`BitchatProtocolError` for malformed JSON, a missing or
+    wrong ``v``, an unknown ``type``, or a line that violates the bound.
+    The subprocess never crashes on bad input; neither does the adapter.
+    """
+    if len(line.encode("utf-8", "replace")) > MAX_STDIN_LINE_BYTES:
+        raise BitchatProtocolError(
+            f"backend line exceeds the {MAX_STDIN_LINE_BYTES} byte bound"
+        )
+    try:
+        raw = json.loads(line)
+    except (json.JSONDecodeError, ValueError) as exc:
+        raise BitchatProtocolError(f"malformed JSON from backend: {exc}") from exc
+    if not isinstance(raw, dict):
+        raise BitchatProtocolError("backend frame must be a JSON object")
+    if raw.get("v") != PROTOCOL_VERSION:
+        raise BitchatProtocolError(
+            f"backend frame has missing or unsupported protocol version "
+            f"{raw.get('v')!r}"
+        )
+    frame_type = raw.get("type")
+    parsers = {
+        "hello": _parse_hello,
+        "radio_state": _parse_radio_state,
+        "message": _parse_message,
+        "send_result": _parse_send_result,
+        "goodbye": _parse_goodbye,
+        "error": _parse_error,
+    }
+    parser = parsers.get(frame_type)
+    if parser is None:
+        raise BitchatProtocolError(f"unknown backend frame type {frame_type!r}")
+    return parser(raw)
+
+
+def _encode(payload: dict[str, Any]) -> str:
+    try:
+        return json.dumps(payload, ensure_ascii=False)
+    except (TypeError, ValueError) as exc:  # pragma: no cover - dict inputs only
+        raise BitchatProtocolError(f"cannot serialize command: {exc}") from exc
+
+
+def _parse_hello(raw: dict[str, Any]) -> HelloInfo:
+    node = raw.get("node")
+    if not isinstance(node, dict):
+        raise BitchatProtocolError("hello frame must carry a node object")
+    peer_id = node.get("peer_id")
+    if not isinstance(peer_id, str) or not peer_id:
+        raise BitchatProtocolError("hello node.peer_id must be a non-empty string")
+    nickname = node.get("nickname")
+    protocol = raw.get("protocol")
+    if not isinstance(protocol, int) or isinstance(protocol, bool):
+        raise BitchatProtocolError("hello protocol must be an integer")
+    return HelloInfo(
+        protocol=protocol,
+        app_version=_optional_str(raw.get("app_version")),
+        peer_id=peer_id,
+        nickname=_optional_str(nickname),
+        identity_path=_optional_str(raw.get("identity")),
+        advertise=_optional_bool(raw.get("advertise")),
+    )
+
+
+def _parse_radio_state(raw: dict[str, Any]) -> RadioState:
+    ready = raw.get("ready")
+    if not isinstance(ready, bool):
+        raise BitchatProtocolError("radio_state ready must be a boolean")
+    stats_raw = raw.get("stats")
+    stats: dict[str, int] = {}
+    if isinstance(stats_raw, dict):
+        for name, value in stats_raw.items():
+            if isinstance(value, int) and not isinstance(value, bool):
+                stats[str(name)] = value
+    return RadioState(
+        ready=ready,
+        reason=_optional_str(raw.get("reason")),
+        advertising=_optional_bool(raw.get("advertising")),
+        advertising_error=_optional_str(raw.get("advertising_error")),
+        links=_str_list(raw.get("links")),
+        link_ids=_str_list(raw.get("link_ids")),
+        neighbors=_str_list(raw.get("neighbors")),
+        stats=stats,
+    )
+
+
+def _parse_message(raw: dict[str, Any]) -> MessageEvent:
+    key = raw.get("key")
+    if not isinstance(key, str) or not key:
+        raise BitchatProtocolError("message key must be a non-empty string")
+    peer_id = raw.get("peer_id")
+    if not isinstance(peer_id, str) or not peer_id:
+        raise BitchatProtocolError("message peer_id must be a non-empty string")
+    text = raw.get("text")
+    if not isinstance(text, str):
+        raise BitchatProtocolError("message text must be a string")
+    provenance = raw.get("provenance")
+    if provenance not in MESSAGE_PROVENANCE_VALUES:
+        raise BitchatProtocolError(
+            f"message provenance must be one of {MESSAGE_PROVENANCE_VALUES}, "
+            f"got {provenance!r}"
+        )
+    timestamp_ms = raw.get("timestamp_ms")
+    if not isinstance(timestamp_ms, int) or isinstance(timestamp_ms, bool):
+        raise BitchatProtocolError("message timestamp_ms must be an integer")
+    return MessageEvent(
+        key=key,
+        peer_id=peer_id,
+        display_name=_optional_str(raw.get("display_name")),
+        timestamp_ms=timestamp_ms,
+        text=text,
+        provenance=str(provenance),
+        verified=_optional_bool(raw.get("verified"), allow_none=True),
+        ingress=_optional_str(raw.get("ingress")),
+        hops_left=(
+            raw.get("hops_left")
+            if isinstance(raw.get("hops_left"), int)
+            and not isinstance(raw.get("hops_left"), bool)
+            else None
+        ),
+    )
+
+
+def _parse_send_result(raw: dict[str, Any]) -> SendResult:
+    request_id = raw.get("request_id")
+    if not isinstance(request_id, str) or not request_id:
+        raise BitchatProtocolError("send_result request_id must be a non-empty string")
+    state = raw.get("state")
+    if state not in SEND_RESULT_STATES:
+        raise BitchatProtocolError(
+            f"send_result state must be one of {sorted(SEND_RESULT_STATES)}, "
+            f"got {state!r}"
+        )
+    key = raw.get("key")
+    if key is not None and not isinstance(key, str):
+        raise BitchatProtocolError("send_result key must be a string or null")
+    links_per_frame_raw = raw.get("links_per_frame")
+    links_per_frame: tuple[tuple[str, ...], ...] = ()
+    if isinstance(links_per_frame_raw, list):
+        links_per_frame = tuple(
+            _str_list(frame_links) for frame_links in links_per_frame_raw
+        )
+    return SendResult(
+        request_id=request_id,
+        state=str(state),
+        key=key,
+        links=_str_list(raw.get("links")),
+        links_per_frame=links_per_frame,
+    )
+
+
+def _parse_goodbye(raw: dict[str, Any]) -> Goodbye:
+    reason = raw.get("reason")
+    if reason not in GOODBYE_REASONS:
+        raise BitchatProtocolError(
+            f"goodbye reason must be one of {sorted(GOODBYE_REASONS)}, got {reason!r}"
+        )
+    radio_released = raw.get("radio_released")
+    if not isinstance(radio_released, bool):
+        raise BitchatProtocolError("goodbye radio_released must be a boolean")
+    return Goodbye(
+        reason=str(reason),
+        radio_released=radio_released,
+        os_held_links=_str_list(raw.get("os_held_links")),
+    )
+
+
+def _parse_error(raw: dict[str, Any]) -> ErrorEvent:
+    return ErrorEvent(
+        reason=_optional_str(raw.get("reason")),
+        request_id=_optional_str(raw.get("request_id")),
+    )
+
+
+def _optional_str(value: object) -> str | None:
+    if isinstance(value, str):
+        return value
+    return None
+
+
+def _optional_bool(value: object, *, allow_none: bool = False) -> bool | None:
+    if isinstance(value, bool):
+        return value
+    if allow_none and value is None:
+        return None
+    return None
+
+
+def _str_list(value: object) -> tuple[str, ...]:
+    if not isinstance(value, list):
+        return ()
+    return tuple(item for item in value if isinstance(item, str))

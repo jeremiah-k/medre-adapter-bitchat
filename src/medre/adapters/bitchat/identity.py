@@ -1,0 +1,88 @@
+"""The backend's stable public-message key is the adapter's native identity.
+
+The Witchat headless contract defines the stable key
+``bitchat.pub.v1:<sender_hex>:<timestamp_ms>:<sha256-of-body>`` (see
+``docs/HEADLESS.md`` at the revision recorded in ``docs/BACKEND.md``). It
+survives relay hops, reconnects and fragment reassembly, and distinguishes
+two valid same-sender, same-timestamp messages through the body digest.
+The backend owns the derivation — a MEDRE-side re-derivation would fork
+the wire contract — so this module validates and parses the key without
+ever rebuilding one: a received message's key is used verbatim as the
+canonical event's native ref and the adapter dedup identity, exactly the
+native-ID-for-dedup boundary the design handoff requires.
+"""
+
+from __future__ import annotations
+
+import re
+from typing import Final
+
+__all__ = [
+    "BITCHAT_KEY_PREFIX",
+    "KeyComponents",
+    "parse_message_key",
+]
+
+BITCHAT_KEY_PREFIX: Final[str] = "bitchat.pub.v1:"
+"""Prefix marking a Witchat headless public-message stable key."""
+
+_KEY_RE = re.compile(
+    r"^bitchat\.pub\.v1:(?P<sender>[0-9a-f]+):(?P<ts>\d+):(?P<digest>[0-9a-f]{64})$"
+)
+
+
+class KeyComponents:
+    """Parsed parts of one stable public-message key.
+
+    Attributes
+    ----------
+    sender:
+        Sender id hex as carried on the key.
+    timestamp_ms:
+        Packet timestamp in milliseconds as carried on the key.
+    body_digest:
+        SHA-256 hex digest of the UTF-8 body.
+    """
+
+    __slots__ = ("sender", "timestamp_ms", "body_digest")
+
+    def __init__(self, sender: str, timestamp_ms: int, body_digest: str) -> None:
+        self.sender = sender
+        self.timestamp_ms = timestamp_ms
+        self.body_digest = body_digest
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, KeyComponents):
+            return NotImplemented
+        return (
+            self.sender == other.sender
+            and self.timestamp_ms == other.timestamp_ms
+            and self.body_digest == other.body_digest
+        )
+
+    def __repr__(self) -> str:  # pragma: no cover - debug aid
+        return (
+            f"KeyComponents(sender={self.sender!r}, "
+            f"timestamp_ms={self.timestamp_ms!r}, "
+            f"body_digest={self.body_digest!r})"
+        )
+
+
+def parse_message_key(key: object) -> KeyComponents | None:
+    """Parse a stable public-message key, or return ``None``.
+
+    The backend supplies the key on every ``message`` event and on every
+    admitted send's terminal ``send_result``. A malformed or foreign key
+    never raises into ingress: the caller decides how to account a frame
+    without a usable native identity.
+    """
+    if not isinstance(key, str):
+        return None
+    match = _KEY_RE.match(key)
+    if match is None:
+        return None
+    return KeyComponents(
+        sender=match.group("sender"),
+        timestamp_ms=int(match.group("ts")),
+        body_digest=match.group("digest"),
+    )

@@ -1,0 +1,79 @@
+[project]
+name = "medre-adapter-bitchat"
+version = "0.1.0"
+readme = "README.md"
+description = "bitchat public-mesh transport adapter for MEDRE"
+requires-python = ">=3.11"
+classifiers = ["Typing :: Typed"]
+license = "MIT"
+dependencies = ["medre>=0.2.0,<0.3.0"]
+
+[project.entry-points."medre.adapters"]
+bitchat = "medre.adapters.bitchat.plugin:adapter_spec"
+
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+namespaces = true
+
+[project.optional-dependencies]
+test = ["pytest==9.1.1", "pytest-asyncio==1.4.0", "pytest-timeout==2.4.0", "jsonschema==4.26.0", "packaging==26.3"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
+pythonpath = ["src", "tests"]
+filterwarnings = ["error"]
+timeout = 360
+addopts = "-m 'not live and not docker and not hardware and not local_integration and not soak and not matrix_sdk and not lxmf_sdk and not meshtastic_sdk and not meshcore_sdk and not bitchat_real'"
+markers = [
+  "live: tests that connect to a real service or hardware (skipped by default)",
+  "docker: tests requiring Docker services (skipped by default)",
+  "matrix_sdk: tests requiring the pinned mindroom-nio Matrix SDK (skipped by default)",
+  "lxmf_sdk: tests requiring the pinned LXMF/RNS SDKs (skipped by default)",
+  "meshtastic_sdk: tests requiring the pinned mtjk Meshtastic SDK (skipped by default)",
+  "meshcore_sdk: tests requiring the pinned meshcore SDK (skipped by default)",
+  "bitchat_real: supplementary tests that spawn the pinned Witchat headless backend binary (skipped by default; never required for green)",
+  "local_integration: real pinned SDK plus deterministic local endpoint (skipped by default)",
+  "soak: extended-duration or repeated-cycle transport endurance tests (skipped by default)",
+  "hardware: tests requiring physical hardware (BLE controllers, radios, etc.) — implies live (skipped by default)",
+]
+
+[tool.setuptools.package-data]
+"medre.adapters.bitchat" = ["py.typed"]
+
+[tool.ruff]
+line-length = 88
+
+[tool.ruff.lint]
+select = ["F", "E4", "E7", "E9", "B", "ASYNC", "RUF100"]
+# RUF001-003: en-dashes in prose are intentional style.
+# SIM105: try/except-pass reads clearer than contextlib.suppress here.
+# ASYNC109: `timeout` parameter naming is the house convention.
+# ASYNC230/240: local-disk reads/writes in async paths are deliberately
+#   synchronous (small files, thread-offloaded where it matters).
+ignore = [
+  "RUF001",
+  "RUF002",
+  "RUF003",
+  "SIM105",
+  "ASYNC109",
+  "ASYNC230",
+  "ASYNC240",
+]
+
+[tool.black]
+target-version = ["py311"]
+
+[tool.mypy]
+python_version = "3.11"
+strict = true
+explicit_package_bases = true
+follow_imports = "silent"
+
+[tool.isort]
+profile = "black"
