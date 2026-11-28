@@ -1,40 +1,65 @@
 # medre-adapter-bitchat
 
-The Bitchat adapter for MEDRE. This repository is a deliberate seed: it
-carries the shared family tooling and no adapter code yet.
+The Bitchat adapter for MEDRE: public `#mesh` text over the Witchat
+headless public-mesh interface. The adapter spawns the Witchat backend
+as a local subprocess, speaks its versioned newline-delimited JSON
+contract on stdin/stdout, and owns nothing about the Bitchat protocol or
+the Bluetooth stack — radio fixes and the headless interface belong to
+the Witchat workspace.
 
-## Phase gate
+## What this adapter does
 
-Adapter code lands here only after the Witchat backend clears three gates in
-its own workspace:
+- **Public `#mesh` text, explicit routes.** The adapter serves exactly
+  one public mesh room (`#mesh` by default) and bridges text both ways
+  through configured MEDRE routes.
+- **Native IDs for dedup.** The backend's stable message key
+  (`bitchat.pub.v1:<sender>:<timestamp_ms>:<sha256(body)>`) is used
+  verbatim as the canonical event's native ref and the adapter dedup
+  identity: a native repeat cannot create a second inbound event, and
+  therefore never a second outbound route. Relay policy belongs to core.
+- **Gossip history stays out of live forwarding.** Messages with
+  `provenance: gossip` (replay markers) are not forwarded by default; a
+  config flag may enable this later and none is built now.
+- **Own echoes are suppressed.** The node's own sends echo back through
+  the mesh; the adapter suppresses them by the reported node identity so
+  a send can never be relayed back out.
+- **Honest send evidence.** `sent_local` (completed local BLE handoff)
+  is the only completed-handoff claim. `no_link`, `no_radio`,
+  `overflow`, `partial`, and `uncertain` are honest failures;
+  `too_large` and `invalid` are permanent payload refusals; a send still
+  `queued` at the deliver budget uses MEDRE's deferred contract with
+  attempt provenance and later feedback.
 
-1. The pinned Witchat revision builds and passes
-   `cargo test --locked --workspace` on Linux.
-2. The Linux radio is qualified for public text in both roles: Linux as BLE
-   central, then Linux as advertised peripheral accepting a reference-client
-   connection.
-3. The opt-in headless public-mesh interface reports live ingress, and a
-   send demonstrates a completed local BLE handoff — with honest no-peer,
-   partial and shutdown states.
-
-Until those gates clear, this repository stays essentially empty on purpose.
-The adapter then pins the tested Witchat revision and implements `bitchat`
-against the headless interface, starting with public `#mesh` text.
+WAN relay integration, private sessions, files, and generic Nostr are
+out of scope for this adapter.
 
 ## Backend
 
-Witchat (MIT, <https://github.com/BarefootJoey/witchat>), pinned at
-`905f17d322752554e077a5a0e774555c38417e50` (v0.1.0). Radio fixes and the
-headless public-mesh interface live in Witchat, not here. Stock Bitchat
-phones remain the reference clients for interoperability qualification.
+Witchat (MIT, <https://github.com/BarefootJoey/witchat>), pinned and
+tested at revision `f96e7366ca0e3d4c94a65e8815796942cf7bacfc` on the
+maintainer fork's `feat/headless-public-mesh` branch — see
+[docs/BACKEND.md](docs/BACKEND.md) for the revision history, the
+reproduction steps, and the contract mapping. The adapter performs no
+network fetches for the backend: the operator supplies the binary path
+via `backend_command`, defaulting to the documented build location.
+Stock Bitchat phones remain the reference clients for interoperability
+qualification.
+
+## Testing without hardware
+
+Every default test runs the real `BitchatAdapter` against a bundled
+deterministic fake backend process (`medre.adapters.bitchat.fake_backend`)
+that speaks the same v1 contract with no Bluetooth and no hardware.
+Supplementary tests that spawn the real pinned binary live behind the
+`bitchat_real` marker and skip cleanly when the binary is absent or the
+radio controller is busy; they are never required for green.
 
 ## Development
-
-The shared Trunk quality gate is the only tooling active in this seed:
 
 ```bash
 .trunk/trunk check --fix --all
 .trunk/trunk check --all --no-fix --ci
 ```
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) for the workflow and the phase gate.
+Adapter tests run against a MEDRE source checkout and its locked uv
+development environment; see [CONTRIBUTING.md](CONTRIBUTING.md).
