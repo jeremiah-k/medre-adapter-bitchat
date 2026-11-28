@@ -386,6 +386,20 @@ class TestSendMapping:
                     )
                 )
 
+    async def test_deliver_refuses_mismatched_envelope_channel(
+        self, make_adapter_context
+    ):
+        async with running_adapter(make_adapter_context) as adapter:
+            with pytest.raises(AdapterPermanentError, match="rendered channel"):
+                await adapter.deliver(
+                    RenderingResult(
+                        event_id="evt-1",
+                        target_adapter=adapter.adapter_id,
+                        target_channel="#other",
+                        payload={"text": "hello", "channel": adapter._config.channel},
+                    )
+                )
+
     async def test_deliver_refuses_radio_plans(self, make_adapter_context):
         async with running_adapter(make_adapter_context) as adapter:
             render = make_render("hello")

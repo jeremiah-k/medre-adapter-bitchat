@@ -271,3 +271,40 @@ async def test_reused_request_id_returns_error_and_keeps_original(fake_backend):
         assert probe.state == "sent_local"
     finally:
         await transport.stop(shutdown_timeout=3.0)
+
+
+async def test_terminal_before_wait_stays_owned(fake_backend):
+    late = []
+    transport = BitchatSubprocessTransport(
+        command=fake_backend.argv,
+        logger=_logger,
+        on_message=lambda event: None,
+        on_send_result=late.append,
+    )
+    await transport.start(startup_timeout=5.0)
+    try:
+        request_id = await transport.send_public("fast hello")
+        assert await wait_until(
+            lambda: transport._pending[request_id].future.done(), timeout=3.0
+        )
+        assert late == []
+        result = await transport.wait_send(request_id, timeout=1.0)
+        assert result.state == "sent_local"
+        assert request_id not in transport._pending
+    finally:
+        await transport.stop(shutdown_timeout=3.0)
+
+
+async def test_timeout_without_queue_admission_is_not_deferred():
+    from medre.adapters.bitchat.transport import _PendingSend
+
+    transport = BitchatSubprocessTransport(
+        command=["unused"], logger=_logger, on_message=lambda event: None
+    )
+    future = asyncio.get_running_loop().create_future()
+    transport._pending["r"] = _PendingSend(request_id="r", future=future)
+    with pytest.raises(BitchatSendError, match="queue admission") as exc:
+        await transport.wait_send("r", timeout=0.0)
+    assert exc.value.transient
+    assert future.cancelled()
+    assert "r" not in transport._pending

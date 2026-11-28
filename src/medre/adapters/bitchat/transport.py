@@ -60,7 +60,8 @@ class _PendingSend:
     request_id: str
     future: asyncio.Future[SendResult]
     queued: bool = False
-    claimed: bool = False
+    # Submission owns the terminal result until its caller relinquishes it.
+    claimed: bool = True
 
 
 class BitchatSubprocessTransport:
@@ -312,12 +313,20 @@ class BitchatSubprocessTransport:
             self._returncode = process.returncode
         self._started = False
         self._fail_pending_sends()
+        for pending in self._pending.values():
+            if pending.future.done() and not pending.future.cancelled():
+                pending.future.exception()
+        self._pending.clear()
         if self._on_exited is not None:
             self._on_exited(self._returncode)
 
     def _fail_pending_sends(self) -> None:
         """Fail every unresolved send with an honest connection error."""
         for pending in list(self._pending.values()):
+            if not pending.claimed:
+                self._pending.pop(pending.request_id, None)
+                pending.future.cancel()
+                continue
             if not pending.future.done():
                 pending.future.set_exception(
                     BitchatSendError(
@@ -326,7 +335,6 @@ class BitchatSubprocessTransport:
                         transient=True,
                     )
                 )
-        self._pending.clear()
 
     # -- Commands -----------------------------------------------------------
 
@@ -355,8 +363,19 @@ class BitchatSubprocessTransport:
         try:
             process.stdin.write((line + "\n").encode("utf-8"))
             await process.stdin.drain()
+        except asyncio.CancelledError:
+            self._pending.pop(request_id, None)
+            if future.done() and not future.cancelled():
+                future.exception()
+            else:
+                future.cancel()
+            raise
         except (BrokenPipeError, ConnectionResetError, OSError) as exc:
             self._pending.pop(request_id, None)
+            if future.done() and not future.cancelled():
+                future.exception()
+            else:
+                future.cancel()
             raise BitchatSendError(
                 f"backend stdin refused the send: {exc}", transient=True
             ) from exc
@@ -374,9 +393,8 @@ class BitchatSubprocessTransport:
         Raises
         ------
         TimeoutError
-            When no terminal result arrived in time. The pending entry
-            stays registered so a later result still reaches
-            ``on_send_result`` and deferred work can be finalized.
+            When queue admission was observed but no terminal result arrived
+            in time. The pending entry stays registered for deferred feedback.
         BitchatSendError
             When the backend refused the request (``error`` event with a
             matching ``request_id``) or died before any terminal result.
@@ -384,7 +402,7 @@ class BitchatSubprocessTransport:
         pending = self._pending.get(request_id)
         if pending is None:
             raise BitchatSendError(
-                f"unknown send request {request_id!r}", transient=False
+                f"unknown send request {request_id!r}", transient=not self.running
             )
         pending.claimed = True
         try:
@@ -392,14 +410,26 @@ class BitchatSubprocessTransport:
                 asyncio.shield(pending.future), timeout=timeout
             )
         except TimeoutError:
-            # Unclaim before re-raising: the send may still complete, and
-            # its terminal result must reach the deferred feedback path
-            # through the late-result callback.
+            # A terminal frame may have resolved the future at the deadline.
+            if pending.future.done():
+                return pending.future.result()
+            if not pending.queued:
+                self._pending.pop(request_id, None)
+                pending.future.cancel()
+                raise BitchatSendError(
+                    "backend did not acknowledge queue admission before the deadline",
+                    transient=True,
+                ) from None
             pending.claimed = False
             raise
-        except BitchatSendError:
-            self._pending.pop(request_id, None)
+        except asyncio.CancelledError:
+            pending.claimed = False
             raise
+        finally:
+            if pending.future.done():
+                self._pending.pop(request_id, None)
+                if not pending.future.cancelled():
+                    pending.future.exception()
 
     async def request_radio_state(self) -> None:
         """Ask the backend for an on-demand ``radio_state`` observation."""
@@ -492,11 +522,13 @@ class BitchatSubprocessTransport:
         if result.state == "queued":
             pending.queued = True
             return
-        self._pending.pop(result.request_id, None)
-        if not pending.future.done():
-            pending.future.set_result(result)
-        if not pending.claimed and self._on_send_result is not None:
-            self._on_send_result(result)
+        if pending.future.done():
+            return
+        pending.future.set_result(result)
+        if not pending.claimed:
+            self._pending.pop(result.request_id, None)
+            if self._on_send_result is not None:
+                self._on_send_result(result)
 
     def _dispatch_error(self, error: protocol.ErrorEvent) -> None:
         if error.request_id is None:
@@ -504,7 +536,10 @@ class BitchatSubprocessTransport:
         pending = self._pending.get(error.request_id)
         if pending is None:
             return
-        self._pending.pop(error.request_id, None)
+        if not pending.claimed:
+            self._pending.pop(error.request_id, None)
+            pending.future.cancel()
+            return
         if not pending.future.done():
             pending.future.set_exception(
                 BitchatSendError(

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 
+import pytest
 from medre_bitchat_tests.helpers.backend_process import (
     FakeBackendProcess,
     make_message_payload,
@@ -161,3 +162,18 @@ async def test_make_message_payload_key_is_deterministic():
     assert first["key"] == second["key"]
     raw = json.dumps(first)
     assert "fake_emit" in raw
+
+
+@pytest.mark.parametrize("state", ["overflow", "too_large", "invalid"])
+async def test_configured_admission_refusal_is_not_queued(state):
+    process = await FakeBackendProcess.spawn(send_state=state)
+    try:
+        await process.wait_for("radio_state", timeout=3.0)
+        await process.send(
+            {"v": 1, "type": "send_public", "request_id": "r-1", "text": "hello"}
+        )
+        result = await process.wait_for("send_result", timeout=3.0)
+        assert result["state"] == state
+        assert "key" not in result
+    finally:
+        await process.aclose()

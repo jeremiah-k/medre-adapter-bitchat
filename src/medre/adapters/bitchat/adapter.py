@@ -683,6 +683,10 @@ class BitchatAdapter(AdapterContract):
         channel = payload.get("channel")
         if channel is None:
             channel = self._config.channel
+        if result.target_adapter != self.adapter_id:
+            raise AdapterPermanentError("bitchat rendered adapter differs from target")
+        if result.target_channel not in (None, self._config.channel):
+            raise AdapterPermanentError("bitchat rendered channel differs from target")
         if channel != self._config.channel:
             raise AdapterPermanentError(
                 f"bitchat serves only the {self._config.channel!r} public "
@@ -907,6 +911,7 @@ class BitchatAdapter(AdapterContract):
             return
 
         def _contain(done: asyncio.Task[Any]) -> None:
+            self._background_tasks.discard(done)
             if done.cancelled() or done.exception() is None:
                 return
             self._logger.warning(
