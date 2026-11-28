@@ -1,0 +1,516 @@
+"""Adapter behavior against the bundled fake backend subprocess.
+
+Lifecycle and honest readiness run against a backend the adapter spawns
+itself. Ingress classification, dedup, and echo suppression run through
+``simulate_inbound`` (the family's deterministic admission path), which
+drives the same gates as the live callback. The full send_result mapping
+is exercised end to end: sent_local → completed local handoff, no_link →
+honest failure, too_large/invalid → permanent, and budget expiry with
+only queued admission → the deferred contract with attempt provenance
+and later feedback.
+"""
+
+from __future__ import annotations
+
+import hashlib
+
+import pytest
+from medre.core.contracts.adapter import (
+    AdapterPermanentError,
+    AdapterSendError,
+)
+from medre.core.events.delivery import DeliveryAttemptProvenance
+from medre.core.rendering.renderer import RenderingResult
+from medre_bitchat_tests.helpers.async_utils import wait_until
+from medre_bitchat_tests.helpers.backend_process import backend_argv
+from medre_bitchat_tests.helpers.running_adapter import running_adapter
+
+from medre.adapters.bitchat.adapter import BitchatAdapter
+from medre.adapters.bitchat.errors import BitchatConnectionError
+from medre.adapters.bitchat.protocol import MessageEvent
+from medre.config.adapters.bitchat import BitchatConfig
+
+FAKE_PEER_ID = "aa" * 8
+REMOTE_PEER_ID = "bb" * 8
+
+
+def _stable_key(peer_id: str, timestamp_ms: int, text: str) -> str:
+    digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
+    return f"bitchat.pub.v1:{peer_id}:{timestamp_ms}:{digest}"
+
+
+def make_message_event(
+    text: str = "hello mesh",
+    peer_id: str = REMOTE_PEER_ID,
+    timestamp_ms: int = 1700000000000,
+    provenance: str = "live",
+    verified: bool | None = True,
+    display_name: str | None = "remote-peer",
+    key: str | None = None,
+) -> MessageEvent:
+    return MessageEvent(
+        key=key or _stable_key(peer_id, timestamp_ms, text),
+        peer_id=peer_id,
+        display_name=display_name,
+        timestamp_ms=timestamp_ms,
+        text=text,
+        provenance=provenance,
+        verified=verified,
+        ingress="in:AA",
+        hops_left=7,
+    )
+
+
+def make_render(text: str, adapter_id: str = "b1") -> RenderingResult:
+    return RenderingResult(
+        event_id="evt-1",
+        target_adapter=adapter_id,
+        target_channel="#mesh",
+        payload={"text": text, "channel": "#mesh"},
+    )
+
+
+class TestLifecycle:
+    async def test_start_binds_own_peer_id_and_reports_health(
+        self, make_adapter_context
+    ):
+        async with running_adapter(make_adapter_context) as adapter:
+            info = await adapter.health_check()
+            assert info.health == "healthy"
+            assert info.platform == "bitchat"
+            assert info.role.value == "transport"
+            rows = adapter.startup_info()["rows"]
+            assert rows[0][0]["name"] == "peer_id"
+            assert rows[0][0]["value"] == FAKE_PEER_ID
+
+    async def test_unready_radio_reports_degraded_not_failed(
+        self, make_adapter_context
+    ):
+        async with running_adapter(
+            make_adapter_context, backend={"radio_unready": "controller busy"}
+        ) as adapter:
+            info = await adapter.health_check()
+            assert info.health == "degraded"
+            diagnostics = adapter.diagnostics()
+            assert diagnostics["radio_ready"] is False
+            assert diagnostics["radio_reason"] == "controller busy"
+
+    async def test_missing_backend_fails_with_actionable_error(
+        self, make_adapter_context, monkeypatch
+    ):
+        config = BitchatConfig(
+            adapter_id="b1",
+            connection_type="subprocess",
+            backend_command=["/nonexistent/witchat/path", "--headless-mesh"],
+        )
+        adapter = BitchatAdapter(config)
+        with pytest.raises(BitchatConnectionError) as excinfo:
+            await adapter.start(make_adapter_context("b1"))
+        assert "docs/BACKEND.md" in str(excinfo.value)
+        await adapter.stop(timeout=5.0)
+
+    async def test_stop_is_idempotent(self, make_adapter_context):
+        async with running_adapter(make_adapter_context) as adapter:
+            pass
+        await adapter.stop(timeout=5.0)
+
+    async def test_restart_after_stop(self, make_adapter_context):
+        config = BitchatConfig(
+            adapter_id="b1",
+            connection_type="subprocess",
+            backend_command=backend_argv(),
+        )
+        adapter = BitchatAdapter(config)
+        await adapter.start(make_adapter_context("b1"))
+        await adapter.stop(timeout=5.0)
+        await adapter.start(make_adapter_context("b1"))
+        try:
+            assert (await adapter.health_check()).health == "healthy"
+        finally:
+            await adapter.stop(timeout=5.0)
+
+    async def test_start_is_idempotent_when_started(self, make_adapter_context):
+        config = BitchatConfig(
+            adapter_id="b1",
+            connection_type="subprocess",
+            backend_command=backend_argv(),
+        )
+        adapter = BitchatAdapter(config)
+        await adapter.start(make_adapter_context("b1"))
+        try:
+            transport_before = adapter._transport
+            # A start on an already-started adapter is a no-op (family
+            # lifecycle rule): no second backend, no state reset.
+            await adapter.start(make_adapter_context("b1"))
+            assert adapter._transport is transport_before
+            assert (await adapter.health_check()).health == "healthy"
+        finally:
+            await adapter.stop(timeout=5.0)
+
+
+class TestIngressViaSimulate:
+    async def test_live_message_published_with_stable_key_native_ref(
+        self, make_adapter_context, inbound_collector
+    ):
+        async with running_adapter(make_adapter_context) as adapter:
+            await adapter.simulate_inbound(make_message_event(text="fresh live text"))
+            assert len(inbound_collector.events) == 1
+            event = inbound_collector.events[0]
+            assert event.payload == {"body": "fresh live text"}
+            assert event.source_channel_id == "#mesh"
+            assert event.source_transport_id == REMOTE_PEER_ID
+            assert event.source_native_ref is not None
+            assert event.source_native_ref.native_message_id == _stable_key(
+                REMOTE_PEER_ID, 1700000000000, "fresh live text"
+            )
+
+    async def test_native_repeat_does_not_publish_twice(
+        self, make_adapter_context, inbound_collector
+    ):
+        # Same stable key delivered twice by the mesh (relay repeat): the
+        # second delivery is suppressed, so no second inbound event — and
+        # therefore no second outbound route — can exist.
+        async with running_adapter(make_adapter_context) as adapter:
+            event = make_message_event(text="repeated text")
+            await adapter.simulate_inbound(event)
+            await adapter.simulate_inbound(event)
+            assert len(inbound_collector.events) == 1
+            assert adapter.diagnostics()["dedup_suppressed"] == 1
+
+    async def test_own_echo_suppressed(self, make_adapter_context, inbound_collector):
+        async with running_adapter(make_adapter_context) as adapter:
+            await adapter.simulate_inbound(
+                make_message_event(text="own echo", peer_id=FAKE_PEER_ID)
+            )
+            assert inbound_collector.events == []
+            diagnostics = adapter.diagnostics()
+            assert diagnostics["own_echoes_suppressed"] == 1
+            assert diagnostics["messages_relayed"] == 0
+
+    async def test_gossip_not_forwarded_by_default(
+        self, make_adapter_context, inbound_collector
+    ):
+        async with running_adapter(make_adapter_context) as adapter:
+            await adapter.simulate_inbound(
+                make_message_event(text="replayed history", provenance="gossip")
+            )
+            assert inbound_collector.events == []
+            assert adapter.diagnostics()["messages_gossip_ignored"] == 1
+
+    async def test_distinct_same_sender_same_time_messages_both_relay(
+        self, make_adapter_context, inbound_collector
+    ):
+        # Same sender and timestamp but different bodies: the stable key's
+        # body digest separates them; neither is deduped away.
+        async with running_adapter(make_adapter_context) as adapter:
+            await adapter.simulate_inbound(
+                make_message_event(text="one", timestamp_ms=1700000000000)
+            )
+            await adapter.simulate_inbound(
+                make_message_event(text="two", timestamp_ms=1700000000000)
+            )
+            assert len(inbound_collector.events) == 2
+
+    async def test_malformed_key_is_ignored_not_published(
+        self, make_adapter_context, inbound_collector
+    ):
+        async with running_adapter(make_adapter_context) as adapter:
+            await adapter.simulate_inbound(
+                make_message_event(text="bad key", key="not-a-native-key")
+            )
+            assert inbound_collector.events == []
+            assert adapter.diagnostics()["malformed_key_ignored"] == 1
+
+
+class TestSendMapping:
+    async def test_sent_local_is_completed_local_handoff(self, make_adapter_context):
+        async with running_adapter(make_adapter_context) as adapter:
+            result = await adapter.deliver(make_render("outbound text"))
+            assert result.disposition == "transport_handoff"
+            assert result.confirmation_level == "local_transport"
+            assert result.native_message_id is not None
+            assert result.native_message_id.startswith("bitchat.pub.v1:")
+            assert result.native_channel_id == "#mesh"
+            assert "fake-link-1" in result.note
+            assert result.metadata["bitchat"]["send_state"] == "sent_local"
+
+    @pytest.mark.parametrize(
+        "state", ["no_link", "no_radio", "overflow", "partial", "uncertain"]
+    )
+    async def test_transport_failure_states_are_transient(
+        self, make_adapter_context, state
+    ):
+        async with running_adapter(
+            make_adapter_context,
+            backend={"send_state": state},
+            send_result_timeout_seconds=5.0,
+        ) as adapter:
+            with pytest.raises(AdapterSendError) as excinfo:
+                await adapter.deliver(make_render("hello"))
+            assert excinfo.value.transient is True
+            assert state in str(excinfo.value)
+            assert adapter.diagnostics()["send_failure_states"][state] == 1
+
+    async def test_too_large_is_permanent(self, make_adapter_context):
+        async with running_adapter(
+            make_adapter_context,
+            backend={"send_state": "too_large"},
+            send_result_timeout_seconds=5.0,
+        ) as adapter:
+            with pytest.raises(AdapterPermanentError):
+                await adapter.deliver(make_render("hello"))
+
+    async def test_invalid_is_permanent(self, make_adapter_context):
+        async with running_adapter(
+            make_adapter_context,
+            backend={"send_state": "invalid"},
+            send_result_timeout_seconds=5.0,
+        ) as adapter:
+            with pytest.raises(AdapterPermanentError):
+                await adapter.deliver(make_render("hello"))
+
+    async def test_queued_only_budget_expiry_defers_with_provenance(
+        self, make_adapter_context, feedback_collector
+    ):
+        # 400 ms delay exceeds the 0.2 s budget: only `queued` admission
+        # is proven when deliver must return.
+        async with running_adapter(
+            make_adapter_context,
+            backend={"send_delay_ms": 400},
+            send_result_timeout_seconds=0.2,
+        ) as adapter:
+            provenance = DeliveryAttemptProvenance(
+                event_id="evt-1",
+                delivery_plan_id="plan-1",
+                outbox_id="outbox-1",
+                attempt_number=1,
+                target_adapter=adapter.adapter_id,
+                target_channel="#mesh",
+                source="live",
+            )
+            render = RenderingResult(
+                event_id="evt-1",
+                target_adapter=adapter.adapter_id,
+                target_channel="#mesh",
+                payload={"text": "slow hello", "channel": "#mesh"},
+                attempt_provenance=provenance,
+                outbox_id="outbox-1",
+                attempt_number=1,
+            )
+            result = await adapter.deliver(render)
+            assert result.disposition == "deferred"
+            assert result.confirmation_level == "local_queue"
+            assert result.native_message_id is None
+            assert adapter.diagnostics()["sends_deferred"] == 1
+            # The terminal result arrives later and is reported through
+            # the feedback sink as a completed transport handoff.
+            await wait_until(
+                lambda: any(
+                    getattr(f, "kind", None) == "deferred_handoff_completed"
+                    for f in feedback_collector.feedback
+                ),
+                timeout=3.0,
+            )
+            feedback = feedback_collector.feedback[-1]
+            assert feedback.attempt_provenance is provenance
+            assert feedback.handoff.disposition == "transport_handoff"
+            assert feedback.handoff.native_message_id.startswith("bitchat.pub.v1:")
+            assert adapter.diagnostics()["sends_deferred_finalized"] == 1
+
+    async def test_deferred_budget_expiry_reports_late_failure(
+        self, make_adapter_context, feedback_collector
+    ):
+        async with running_adapter(
+            make_adapter_context,
+            backend={"send_state": "no_link", "send_delay_ms": 400},
+            send_result_timeout_seconds=0.2,
+        ) as adapter:
+            provenance = DeliveryAttemptProvenance(
+                event_id="evt-2",
+                delivery_plan_id="plan-2",
+                outbox_id="outbox-2",
+                attempt_number=1,
+                target_adapter=adapter.adapter_id,
+                target_channel="#mesh",
+                source="live",
+            )
+            render = RenderingResult(
+                event_id="evt-2",
+                target_adapter=adapter.adapter_id,
+                target_channel="#mesh",
+                payload={"text": "hello", "channel": "#mesh"},
+                attempt_provenance=provenance,
+                outbox_id="outbox-2",
+                attempt_number=1,
+            )
+            result = await adapter.deliver(render)
+            assert result.disposition == "deferred"
+            await wait_until(
+                lambda: any(
+                    getattr(f, "kind", None) == "deferred_handoff_failed"
+                    for f in feedback_collector.feedback
+                ),
+                timeout=3.0,
+            )
+            feedback = feedback_collector.feedback[-1]
+            assert feedback.outcome == "exhausted"
+            assert feedback.error == "send_result no_link"
+
+    async def test_budget_expiry_without_provenance_fails_honestly(
+        self, make_adapter_context
+    ):
+        async with running_adapter(
+            make_adapter_context,
+            backend={"send_delay_ms": 400},
+            send_result_timeout_seconds=0.2,
+        ) as adapter:
+            with pytest.raises(AdapterSendError) as excinfo:
+                await adapter.deliver(make_render("hello"))
+            assert excinfo.value.transient is True
+            assert "attempt provenance" in str(excinfo.value)
+
+    async def test_deliver_refuses_non_rendering_result(self, make_adapter_context):
+        async with running_adapter(make_adapter_context) as adapter:
+            with pytest.raises(AdapterPermanentError):
+                await adapter.deliver({"text": "raw dict"})  # type: ignore[arg-type]
+
+    async def test_deliver_refuses_foreign_channel(self, make_adapter_context):
+        async with running_adapter(make_adapter_context) as adapter:
+            with pytest.raises(AdapterPermanentError):
+                await adapter.deliver(
+                    RenderingResult(
+                        event_id="evt-1",
+                        target_adapter=adapter.adapter_id,
+                        target_channel="#other",
+                        payload={"text": "hello", "channel": "#other"},
+                    )
+                )
+
+    async def test_deliver_refuses_radio_plans(self, make_adapter_context):
+        async with running_adapter(make_adapter_context) as adapter:
+            render = make_render("hello")
+            object.__setattr__(render, "radio_plan", object())
+            with pytest.raises(AdapterPermanentError):
+                await adapter.deliver(render)
+
+    async def test_sent_send_echoes_suppressed_end_to_end(
+        self, make_adapter_context, inbound_collector
+    ):
+        # With --echo-sends the fake echoes every sent_local send back as
+        # a message from the node's own peer id: the adapter must not
+        # relay its own send back into the pipeline.
+        async with running_adapter(
+            make_adapter_context, backend={"echo_sends": True}
+        ) as adapter:
+            result = await adapter.deliver(make_render("hello mesh"))
+            assert result.disposition == "transport_handoff"
+            await wait_until(
+                lambda: adapter.diagnostics()["own_echoes_suppressed"] == 1,
+                timeout=3.0,
+            )
+            assert inbound_collector.events == []
+
+    async def test_core_bound_delivery_validates_target_binding(
+        self, make_adapter_context
+    ):
+        async with running_adapter(make_adapter_context) as adapter:
+            provenance = DeliveryAttemptProvenance(
+                event_id="evt-9",
+                delivery_plan_id="plan-9",
+                outbox_id="outbox-9",
+                attempt_number=1,
+                target_adapter=adapter.adapter_id,
+                target_channel="#mesh",
+                source="live",
+            )
+            render = RenderingResult(
+                event_id="evt-9",
+                target_adapter=adapter.adapter_id,
+                target_channel="#mesh",
+                payload={"text": "hello", "channel": "#mesh"},
+                attempt_provenance=provenance,
+            )
+            # Simulate a result whose envelope was tampered with after
+            # core froze it (prebuilt results bypassing the renderer):
+            # mutate the provenance the frozen result already carries.
+            object.__setattr__(provenance, "target_adapter", "other-node")
+            with pytest.raises(AdapterPermanentError):
+                await adapter.deliver(render)
+
+    async def test_core_bound_delivery_accepts_matching_provenance(
+        self, make_adapter_context
+    ):
+        async with running_adapter(make_adapter_context) as adapter:
+            provenance = DeliveryAttemptProvenance(
+                event_id="evt-9",
+                delivery_plan_id="plan-9",
+                outbox_id="outbox-9",
+                attempt_number=1,
+                target_adapter=adapter.adapter_id,
+                target_channel="#mesh",
+                source="live",
+            )
+            render = RenderingResult(
+                event_id="evt-9",
+                target_adapter=adapter.adapter_id,
+                target_channel="#mesh",
+                payload={"text": "hello", "channel": "#mesh"},
+                attempt_provenance=provenance,
+            )
+            result = await adapter.deliver(render)
+            assert result.disposition == "transport_handoff"
+
+    async def test_before_native_send_grant_is_invoked_when_present(
+        self, make_adapter_context
+    ):
+        grants: list[int] = []
+
+        async def grant() -> None:
+            grants.append(1)
+
+        async with running_adapter(make_adapter_context) as adapter:
+            render = RenderingResult(
+                event_id="evt-1",
+                target_adapter=adapter.adapter_id,
+                target_channel="#mesh",
+                payload={"text": "hello", "channel": "#mesh"},
+                before_native_send=grant,
+            )
+            result = await adapter.deliver(render)
+            assert result.disposition == "transport_handoff"
+            assert grants == [1]
+
+
+class TestSimulateLifecycle:
+    async def test_simulate_inbound_publishes_and_dedups(
+        self, make_adapter_context, inbound_collector
+    ):
+        async with running_adapter(make_adapter_context) as adapter:
+            event = make_message_event(text="simulated")
+            await adapter.simulate_inbound(event)
+            await adapter.simulate_inbound(event)
+            assert len(inbound_collector.events) == 1
+
+    async def test_simulate_inbound_before_start_raises(self, make_adapter_context):
+        config = BitchatConfig(
+            adapter_id="b1",
+            connection_type="subprocess",
+            backend_command=backend_argv(),
+        )
+        adapter = BitchatAdapter(config)
+        with pytest.raises(RuntimeError):
+            await adapter.simulate_inbound(make_message_event())
+
+    async def test_simulate_inbound_after_stop_is_refused(
+        self, make_adapter_context, inbound_collector
+    ):
+        config = BitchatConfig(
+            adapter_id="b1",
+            connection_type="subprocess",
+            backend_command=backend_argv(),
+        )
+        adapter = BitchatAdapter(config)
+        await adapter.start(make_adapter_context("b1"))
+        await adapter.stop(timeout=5.0)
+        await adapter.simulate_inbound(make_message_event())
+        assert inbound_collector.events == []

@@ -1,0 +1,18 @@
+{
+  "bitchat": {
+    "schema_version": 1,
+    "key": "bitchat.pub.v1:bb02bb02bb02bb02bb02bb02bb02bb02bb02bb02bb02bb02bb02bb02bb02bb02:1700000000000:4bb0bde53b7ecaba57939b1bfe6c8c4c04a8b3c1f75d10b0d27a4c30d6a4f6e2",
+    "peer_id": "bb02bb02bb02bb02bb02bb02bb02bb02bb02bb02bb02bb02bb02bb02bb02bb02",
+    "display_name": "remote-peer",
+    "timestamp_ms": 1700000000000,
+    "provenance": "live",
+    "verified": true,
+    "ingress": "in:AA",
+    "hops_left": 7,
+    "channel": "#mesh",
+    "gate": {
+      "action": "relay",
+      "reason": "relay"
+    }
+  }
+}

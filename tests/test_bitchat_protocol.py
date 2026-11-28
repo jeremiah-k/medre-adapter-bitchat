@@ -1,0 +1,301 @@
+"""v1 NDJSON protocol parsing and encoding against the documented contract."""
+
+from __future__ import annotations
+
+import json
+
+import pytest
+
+from medre.adapters.bitchat import protocol
+from medre.adapters.bitchat.errors import BitchatProtocolError
+from medre.adapters.bitchat.limits import MAX_STDIN_LINE_BYTES
+from medre.adapters.bitchat.protocol import (
+    Goodbye,
+    HelloInfo,
+    MessageEvent,
+    RadioState,
+    SendResult,
+    encode_radio_state_request,
+    encode_send_public,
+    encode_shutdown,
+    parse_line,
+)
+
+
+class TestHello:
+    def test_parses_full_hello(self) -> None:
+        line = json.dumps(
+            {
+                "v": 1,
+                "type": "hello",
+                "protocol": 1,
+                "app_version": "witchat 0.1.0",
+                "node": {"peer_id": "abcd", "nickname": "node"},
+                "identity": "/tmp/identity.json",
+                "advertise": True,
+            }
+        )
+        frame = parse_line(line)
+        assert isinstance(frame, HelloInfo)
+        assert frame.protocol == 1
+        assert frame.peer_id == "abcd"
+        assert frame.nickname == "node"
+        assert frame.identity_path == "/tmp/identity.json"
+        assert frame.advertise is True
+
+    def test_hello_requires_node_peer_id(self) -> None:
+        with pytest.raises(BitchatProtocolError):
+            parse_line(json.dumps({"v": 1, "type": "hello", "protocol": 1, "node": {}}))
+
+
+class TestRadioState:
+    def test_parses_radio_state(self) -> None:
+        frame = parse_line(
+            json.dumps(
+                {
+                    "v": 1,
+                    "type": "radio_state",
+                    "ready": True,
+                    "reason": "idle",
+                    "advertising": True,
+                    "advertising_error": None,
+                    "links": ["l1", "l2"],
+                    "link_ids": ["l1"],
+                    "neighbors": ["n1"],
+                    "stats": {"frames_in": 3, "messages_in": 1},
+                }
+            )
+        )
+        assert isinstance(frame, RadioState)
+        assert frame.ready is True
+        assert frame.reason == "idle"
+        assert frame.links == ("l1", "l2")
+        assert frame.stats == {"frames_in": 3, "messages_in": 1}
+
+    def test_radio_state_requires_boolean_ready(self) -> None:
+        with pytest.raises(BitchatProtocolError):
+            parse_line(json.dumps({"v": 1, "type": "radio_state", "ready": "yes"}))
+
+
+class TestMessage:
+    def test_parses_live_message(self) -> None:
+        frame = parse_line(
+            json.dumps(
+                {
+                    "v": 1,
+                    "type": "message",
+                    "key": "bitchat.pub.v1:abcd:1700000000000:" + "0a" * 32,
+                    "peer_id": "abcd",
+                    "display_name": "nick",
+                    "timestamp_ms": 1700000000000,
+                    "text": "hello",
+                    "provenance": "live",
+                    "verified": True,
+                    "ingress": "in:AA",
+                    "hops_left": 7,
+                }
+            )
+        )
+        assert isinstance(frame, MessageEvent)
+        assert frame.key.startswith("bitchat.pub.v1:")
+        assert frame.provenance == "live"
+        assert frame.verified is True
+        assert frame.ingress == "in:AA"
+        assert frame.hops_left == 7
+
+    def test_gossip_and_null_verified_parse(self) -> None:
+        frame = parse_line(
+            json.dumps(
+                {
+                    "v": 1,
+                    "type": "message",
+                    "key": "bitchat.pub.v1:abcd:1700000000000:" + "0a" * 32,
+                    "peer_id": "abcd",
+                    "timestamp_ms": 1700000000000,
+                    "text": "old news",
+                    "provenance": "gossip",
+                    "verified": None,
+                }
+            )
+        )
+        assert isinstance(frame, MessageEvent)
+        assert frame.provenance == "gossip"
+        assert frame.verified is None
+
+    def test_rejects_foreign_provenance(self) -> None:
+        with pytest.raises(BitchatProtocolError):
+            parse_line(
+                json.dumps(
+                    {
+                        "v": 1,
+                        "type": "message",
+                        "key": "k",
+                        "peer_id": "abcd",
+                        "timestamp_ms": 1,
+                        "text": "x",
+                        "provenance": "carrier-pigeon",
+                    }
+                )
+            )
+
+    def test_rejects_non_string_text(self) -> None:
+        with pytest.raises(BitchatProtocolError):
+            parse_line(
+                json.dumps(
+                    {
+                        "v": 1,
+                        "type": "message",
+                        "key": "k",
+                        "peer_id": "abcd",
+                        "timestamp_ms": 1,
+                        "text": 42,
+                        "provenance": "live",
+                    }
+                )
+            )
+
+
+class TestSendResult:
+    def test_parses_sent_local(self) -> None:
+        frame = parse_line(
+            json.dumps(
+                {
+                    "v": 1,
+                    "type": "send_result",
+                    "request_id": "r-7",
+                    "state": "sent_local",
+                    "key": "bitchat.pub.v1:abcd:1:" + "0b" * 32,
+                    "links": ["l1", "l2"],
+                }
+            )
+        )
+        assert isinstance(frame, SendResult)
+        assert frame.state == "sent_local"
+        assert frame.links == ("l1", "l2")
+        assert frame.key is not None
+
+    def test_parses_partial_links_per_frame(self) -> None:
+        frame = parse_line(
+            json.dumps(
+                {
+                    "v": 1,
+                    "type": "send_result",
+                    "request_id": "r-8",
+                    "state": "partial",
+                    "links_per_frame": [["l1"], ["l2"]],
+                }
+            )
+        )
+        assert isinstance(frame, SendResult)
+        assert frame.state == "partial"
+        assert frame.links_per_frame == (("l1",), ("l2",))
+
+    def test_rejects_unknown_state(self) -> None:
+        with pytest.raises(BitchatProtocolError):
+            parse_line(
+                json.dumps(
+                    {"v": 1, "type": "send_result", "request_id": "r", "state": "vibes"}
+                )
+            )
+
+    def test_queued_is_a_known_non_terminal_state(self) -> None:
+        frame = parse_line(
+            json.dumps(
+                {"v": 1, "type": "send_result", "request_id": "r", "state": "queued"}
+            )
+        )
+        assert isinstance(frame, SendResult)
+        assert frame.state == "queued"
+        assert "queued" not in protocol.TERMINAL_SEND_STATES
+
+
+class TestGoodbyeAndError:
+    def test_parses_goodbye(self) -> None:
+        frame = parse_line(
+            json.dumps(
+                {
+                    "v": 1,
+                    "type": "goodbye",
+                    "reason": "requested",
+                    "radio_released": True,
+                    "os_held_links": [],
+                }
+            )
+        )
+        assert isinstance(frame, Goodbye)
+        assert frame.radio_released is True
+        assert frame.reason == "requested"
+
+    def test_rejects_foreign_goodbye_reason(self) -> None:
+        with pytest.raises(BitchatProtocolError):
+            parse_line(
+                json.dumps(
+                    {
+                        "v": 1,
+                        "type": "goodbye",
+                        "reason": "whatever",
+                        "radio_released": True,
+                    }
+                )
+            )
+
+    def test_parses_error_with_request_id(self) -> None:
+        frame = parse_line(
+            json.dumps(
+                {
+                    "v": 1,
+                    "type": "error",
+                    "reason": "line_too_large",
+                    "request_id": "r-1",
+                }
+            )
+        )
+        assert frame.request_id == "r-1"
+
+
+class TestRefusals:
+    def test_malformed_json_refused(self) -> None:
+        with pytest.raises(BitchatProtocolError):
+            parse_line("{not json")
+
+    def test_missing_version_refused(self) -> None:
+        with pytest.raises(BitchatProtocolError):
+            parse_line(json.dumps({"type": "radio_state"}))
+
+    def test_wrong_version_refused(self) -> None:
+        with pytest.raises(BitchatProtocolError):
+            parse_line(json.dumps({"v": 2, "type": "radio_state"}))
+
+    def test_unknown_type_refused(self) -> None:
+        with pytest.raises(BitchatProtocolError):
+            parse_line(json.dumps({"v": 1, "type": "telepathy"}))
+
+    def test_oversized_line_refused(self) -> None:
+        big = json.dumps(
+            {"v": 1, "type": "radio_state", "pad": "x" * (MAX_STDIN_LINE_BYTES + 10)}
+        )
+        with pytest.raises(BitchatProtocolError):
+            parse_line(big)
+
+
+class TestEncoding:
+    def test_encode_send_public(self) -> None:
+        line = encode_send_public("medre-send-1", "hello mesh")
+        raw = json.loads(line)
+        assert raw == {
+            "v": 1,
+            "type": "send_public",
+            "request_id": "medre-send-1",
+            "text": "hello mesh",
+        }
+
+    def test_encode_send_public_refuses_oversized_line(self) -> None:
+        with pytest.raises(BitchatProtocolError):
+            encode_send_public("r", "x" * (MAX_STDIN_LINE_BYTES))
+
+    def test_encode_radio_state_and_shutdown(self) -> None:
+        assert json.loads(encode_radio_state_request()) == {
+            "v": 1,
+            "type": "radio_state",
+        }
+        assert json.loads(encode_shutdown()) == {"v": 1, "type": "shutdown"}
