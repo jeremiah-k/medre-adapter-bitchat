@@ -308,3 +308,48 @@ async def test_timeout_without_queue_admission_is_not_deferred():
     assert exc.value.transient
     assert future.cancelled()
     assert "r" not in transport._pending
+
+
+async def test_startup_cancellation_reaps_a_child_still_being_spawned(
+    fake_backend, monkeypatch
+):
+    creating = asyncio.Event()
+    release_spawn = asyncio.Event()
+    spawn = asyncio.create_subprocess_exec
+
+    async def start_after_release(*args, **kwargs):
+        creating.set()
+        await release_spawn.wait()
+        return await spawn(*args, **kwargs)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", start_after_release)
+    transport = BitchatSubprocessTransport(
+        command=fake_backend.argv, logger=_logger, on_message=lambda event: None
+    )
+    startup = asyncio.create_task(transport.start(startup_timeout=3))
+    await asyncio.wait_for(creating.wait(), timeout=1)
+    startup.cancel()
+    release_spawn.set()
+
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(startup, timeout=4)
+    assert transport.returncode == 0
+    assert transport.goodbye is not None and transport.goodbye.radio_released
+
+
+async def test_shutdown_reaps_child_with_a_stalled_command_pipe(
+    fake_backend, monkeypatch
+):
+    transport = BitchatSubprocessTransport(
+        command=fake_backend.argv, logger=_logger, on_message=lambda event: None
+    )
+    await transport.start(startup_timeout=3)
+    assert transport._process is not None and transport._process.stdin is not None
+
+    async def stall():
+        await asyncio.Future()
+
+    monkeypatch.setattr(transport._process.stdin, "drain", stall)
+    await asyncio.wait_for(transport.stop(shutdown_timeout=0.2), timeout=2)
+    assert transport.returncode is not None
+    assert not transport.running

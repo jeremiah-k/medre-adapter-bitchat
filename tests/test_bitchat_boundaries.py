@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import ast
 import re
+import sys
 
 from medre.core.events.canonical import CanonicalEvent
 
@@ -139,38 +140,10 @@ class TestAdapterIsolation:
 class TestSdkFreeImportGuard:
     """The adapter owns subprocess knowledge only — no third-party SDKs."""
 
-    _ALLOWED_ROOTS = {
-        "medre",
-        "__future__",
-        "asyncio",
-        "json",
-        "logging",
-        "sys",
-        "dataclasses",
-        "typing",
-        "collections",
-        "time",
-        "re",
-        "argparse",
-        "hashlib",
-        "uuid",
-        "datetime",
-        "pathlib",
-        "abc",
-        "enum",
-        "math",
-        "contextlib",
-        "types",
-        "functools",
-        "itertools",
-        "warnings",
-        "copy",
-    }
-
     def _assert_sdk_free(self, module) -> None:
         for import_name in _module_imports(module):
             root = import_name.split(".")[0]
-            assert root in self._ALLOWED_ROOTS, (
+            assert root == "medre" or root in sys.stdlib_module_names, (
                 f"{module.__name__} imports {import_name!r}; the bitchat "
                 "adapter must stay SDK-free (stdlib + medre only)"
             )

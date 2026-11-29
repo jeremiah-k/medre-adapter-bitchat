@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import signal
 from dataclasses import dataclass
 from typing import Callable
 
@@ -112,16 +113,17 @@ class BitchatSubprocessTransport:
         self._on_exited = on_exited
 
         self._process: asyncio.subprocess.Process | None = None
+        self._spawn_task: asyncio.Task[None] | None = None
         self._reader_task: asyncio.Task[None] | None = None
         self._hello: HelloInfo | None = None
         self._radio_state: RadioState | None = None
         self._goodbye: Goodbye | None = None
-        self._returncode: int | None = None
         self._pending: dict[str, _PendingSend] = {}
         self._next_request_id: int = 0
         self._protocol_error_count: int = 0
         self._started: bool = False
-        self._stopping: bool = False
+        self._stop_task: asyncio.Task[None] | None = None
+        self._reader_ended = False
 
         self._hello_event = asyncio.Event()
         self._radio_state_event = asyncio.Event()
@@ -147,12 +149,16 @@ class BitchatSubprocessTransport:
     @property
     def running(self) -> bool:
         """Whether the backend process is alive and the reader is active."""
-        return self._started and not self._goodbye_event.is_set()
+        return (
+            self._started
+            and self._stop_task is None
+            and not self._goodbye_event.is_set()
+        )
 
     @property
     def returncode(self) -> int | None:
         """Backend exit status once observed; ``None`` while unknown."""
-        return self._returncode
+        return self._process.returncode if self._process is not None else None
 
     @property
     def protocol_error_count(self) -> int:
@@ -174,10 +180,44 @@ class BitchatSubprocessTransport:
             an exiting child is transient (a busy or absent radio
             controller can recover on a later start).
         """
-        if self._started:
+        if self._spawn_task is not None:
             raise BitchatConnectionError(
                 "bitchat transport already started", transient=False
             )
+        self._spawn_task = asyncio.create_task(
+            self._spawn(), name="bitchat-backend-spawn"
+        )
+        try:
+            async with asyncio.timeout(startup_timeout):
+                await asyncio.shield(self._spawn_task)
+                if self._stop_task is not None:
+                    raise asyncio.CancelledError("backend startup was stopped")
+                await self._hello_event.wait()
+                if self._hello is None:
+                    raise BitchatConnectionError("backend exited before hello")
+                if self._hello.protocol != PROTOCOL_VERSION:
+                    raise BitchatConnectionError(
+                        f"backend reports protocol version {self._hello.protocol}, "
+                        f"adapter implements {PROTOCOL_VERSION}",
+                        transient=False,
+                    )
+                await self._radio_state_event.wait()
+                if (
+                    self._radio_state is None
+                    or self._reader_ended
+                    or self._stop_task is not None
+                ):
+                    raise BitchatConnectionError("backend exited during startup")
+        except TimeoutError as exc:
+            await self.stop(shutdown_timeout=startup_timeout)
+            raise BitchatConnectionError(
+                f"backend handshake not observed within {startup_timeout}s"
+            ) from exc
+        except (asyncio.CancelledError, BitchatConnectionError):
+            await self.stop(shutdown_timeout=startup_timeout)
+            raise
+
+    async def _spawn(self) -> None:
         try:
             self._process = await asyncio.create_subprocess_exec(
                 *self._command,
@@ -205,120 +245,67 @@ class BitchatSubprocessTransport:
         )
         self._started = True
 
-        try:
-            await asyncio.wait_for(self._hello_event.wait(), timeout=startup_timeout)
-        except TimeoutError as exc:
-            await self._terminate_unresponsive(exc)
-            raise BitchatConnectionError(
-                f"backend hello not observed within {startup_timeout}s"
-            ) from exc
-        assert self._hello is not None
-        if self._hello.protocol != PROTOCOL_VERSION:
-            await self.stop(shutdown_timeout=startup_timeout)
-            raise BitchatConnectionError(
-                f"backend reports protocol version {self._hello.protocol}, "
-                f"adapter implements {PROTOCOL_VERSION}",
-                transient=False,
-            )
-
-        try:
-            await asyncio.wait_for(
-                self._radio_state_event.wait(), timeout=startup_timeout
-            )
-        except TimeoutError as exc:
-            await self._terminate_unresponsive(exc)
-            raise BitchatConnectionError(
-                f"backend radio_state not observed within {startup_timeout}s"
-            ) from exc
-
-    async def _terminate_unresponsive(self, cause: Exception) -> None:
-        """Kill a backend that failed the startup handshake."""
-        self._logger.warning(
-            "bitchat backend failed the startup handshake; terminating child"
-        )
-        try:
-            await self.stop(shutdown_timeout=2.0)
-        except Exception:
-            pass
-        del cause
-
     async def stop(self, shutdown_timeout: float) -> None:
-        """Shut the backend down through the contract, awaiting radio release.
+        """Own one shutdown and keep draining stdout until the child exits."""
+        if self._stop_task is None and self._spawn_task is not None:
+            self._stop_task = asyncio.create_task(
+                self._stop_process(self._spawn_task, max(0.0, shutdown_timeout)),
+                name="bitchat-backend-stop",
+            )
+        if self._stop_task is not None:
+            await asyncio.shield(self._stop_task)
 
-        Sends the ``shutdown`` command and waits for ``goodbye`` with
-        ``radio_released`` — the backend owns the Bluetooth radio and the
-        contract's shutdown path is the only honest handback. SIGINT
-        (``interrupt``) is the documented fallback; the process is killed
-        only when even that fails within the deadline, and the exit status
-        stays observable in :attr:`returncode` either way. In-flight send
-        waiters are failed honestly once the child is gone.
-        """
-        if not self._started:
+    async def _stop_process(self, spawn: asyncio.Task[None], timeout: float) -> None:
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout
+        try:
+            # A cancelled startup may have a child already in flight.
+            await spawn
+        except BitchatConnectionError:
             return
-        self._stopping = True
         process = self._process
-        if process is None or process.stdin is None:
-            return
-
-        if not self._goodbye_event.is_set():
+        assert process is not None
+        escalation_budget = min(0.5, timeout / 4)
+        graceful = deadline - escalation_budget
+        interrupt = deadline - min(0.1, escalation_budget / 2)
+        if process.returncode is None:
             try:
-                process.stdin.write((protocol.encode_shutdown() + "\n").encode("utf-8"))
-                await process.stdin.drain()
-            except (BrokenPipeError, ConnectionResetError, OSError):
-                # The child died before the command landed; the reader
-                # observes EOF and goodbye stays unset — fall through to
-                # the bounded wait and terminate below.
-                pass
-
-            try:
-                await asyncio.wait_for(
-                    self._goodbye_event.wait(), timeout=shutdown_timeout
-                )
-            except TimeoutError:
-                self._logger.warning(
-                    "bitchat backend did not reach goodbye within %ss; "
-                    "sending SIGINT, then killing",
-                    shutdown_timeout,
-                )
+                async with asyncio.timeout_at(graceful):
+                    if not self._goodbye_event.is_set() and process.stdin is not None:
+                        process.stdin.write(
+                            (protocol.encode_shutdown() + "\n").encode("utf-8")
+                        )
+                        await process.stdin.drain()
+                    await process.wait()
+            except (TimeoutError, OSError):
+                self._logger.warning("bitchat backend did not exit; interrupting")
                 try:
-                    process.terminate()
-                    await asyncio.wait_for(process.wait(), timeout=2.0)
-                except (TimeoutError, ProcessLookupError, OSError):
+                    process.send_signal(signal.SIGINT)
+                    async with asyncio.timeout_at(interrupt):
+                        await process.wait()
+                except (TimeoutError, OSError, ValueError):
                     try:
                         process.kill()
                     except ProcessLookupError:
                         pass
+                    try:
+                        async with asyncio.timeout_at(deadline):
+                            await process.wait()
+                    except TimeoutError:
+                        self._logger.warning(
+                            "bitchat backend did not reap within the stop budget"
+                        )
 
-        await self._finish_stop()
-
-    async def _finish_stop(self) -> None:
-        """Complete teardown: join the reader, reap the child, fail leftovers."""
         if self._reader_task is not None:
-            self._reader_task.cancel()
             try:
-                await self._reader_task
-            except asyncio.CancelledError:
-                pass
-            self._reader_task = None
-        process = self._process
-        if process is not None and process.returncode is None:
-            try:
-                await asyncio.wait_for(process.wait(), timeout=5.0)
+                async with asyncio.timeout_at(deadline):
+                    await asyncio.shield(self._reader_task)
             except TimeoutError:
-                try:
-                    process.kill()
-                except ProcessLookupError:
-                    pass
-        if process is not None:
-            self._returncode = process.returncode
+                self._reader_task.cancel()
+                await asyncio.gather(self._reader_task, return_exceptions=True)
         self._started = False
-        self._fail_pending_sends()
-        for pending in self._pending.values():
-            if pending.future.done() and not pending.future.cancelled():
-                pending.future.exception()
-        self._pending.clear()
-        if self._on_exited is not None:
-            self._on_exited(self._returncode)
+        if self._goodbye is None or not self._goodbye.radio_released:
+            self._logger.warning("bitchat backend exit has no confirmed radio release")
 
     def _fail_pending_sends(self) -> None:
         """Fail every unresolved send with an honest connection error."""
@@ -423,7 +410,8 @@ class BitchatSubprocessTransport:
             pending.claimed = False
             raise
         except asyncio.CancelledError:
-            pending.claimed = False
+            self._pending.pop(request_id, None)
+            pending.future.cancel()
             raise
         finally:
             if pending.future.done():
@@ -454,7 +442,10 @@ class BitchatSubprocessTransport:
             while True:
                 try:
                     raw = await stdout.readline()
-                except (ValueError, OSError):
+                except OSError:
+                    self._record_protocol_error("backend stdout read failed")
+                    break
+                except ValueError:
                     # ValueError: a line exceeded the stream limit. The
                     # backend never sends such lines; count it honestly.
                     self._record_protocol_error("backend line exceeded stream limit")
@@ -473,19 +464,13 @@ class BitchatSubprocessTransport:
                     continue
                 self._dispatch(frame)
         finally:
-            if not self._goodbye_event.is_set():
-                self._goodbye_event.set()
-            if self._process is not None and self._process.returncode is None:
-                # The child ended; reap its status so returncode is honest.
-                try:
-                    code = await asyncio.wait_for(self._process.wait(), timeout=2.0)
-                    self._returncode = code
-                except TimeoutError:
-                    pass
-            # A compliant backend resolves pending sends with a terminal
-            # ``uncertain`` result before ``goodbye``; anything still
-            # pending at EOF failed honestly and its waiter must know.
+            self._reader_ended = True
+            self._goodbye_event.set()
+            self._hello_event.set()
+            self._radio_state_event.set()
             self._fail_pending_sends()
+            if self._on_exited is not None:
+                self._on_exited(self.returncode)
 
     def _record_protocol_error(self, detail: str) -> None:
         self._protocol_error_count += 1

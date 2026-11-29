@@ -12,6 +12,7 @@ and later feedback.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 
 import pytest
@@ -355,6 +356,63 @@ class TestSendMapping:
             feedback = feedback_collector.feedback[-1]
             assert feedback.outcome == "exhausted"
             assert feedback.error == "send_result no_link"
+
+    async def test_backend_exit_finalizes_deferred_send_and_updates_health(
+        self, make_adapter_context, feedback_collector
+    ):
+        async with running_adapter(
+            make_adapter_context,
+            backend={"send_delay_ms": 5000},
+            send_result_timeout_seconds=0.2,
+        ) as adapter:
+            provenance = DeliveryAttemptProvenance(
+                event_id="evt-1",
+                delivery_plan_id="plan-1",
+                outbox_id="outbox-1",
+                attempt_number=1,
+                target_adapter=adapter.adapter_id,
+                target_channel="#mesh",
+                source="live",
+            )
+            render = RenderingResult(
+                event_id="evt-1",
+                target_adapter=adapter.adapter_id,
+                target_channel="#mesh",
+                payload={"text": "hello", "channel": "#mesh"},
+                attempt_provenance=provenance,
+            )
+            assert (await adapter.deliver(render)).disposition == "deferred"
+            transport = adapter._transport
+            assert transport is not None and transport._process is not None
+            transport._process.kill()
+
+            assert await wait_until(lambda: len(feedback_collector.feedback) == 1)
+            feedback = feedback_collector.feedback[0]
+            assert feedback.attempt_provenance is provenance
+            assert feedback.outcome == "abandoned"
+            assert adapter.diagnostics()["health"] == "degraded"
+            assert not adapter.diagnostics()["radio_ready"]
+
+    async def test_send_deadline_bounds_a_stalled_command_pipe(
+        self, make_adapter_context, monkeypatch
+    ):
+        async with running_adapter(
+            make_adapter_context, send_result_timeout_seconds=0.01
+        ) as adapter:
+            transport = adapter._transport
+            assert transport is not None and transport._process is not None
+            stdin = transport._process.stdin
+            assert stdin is not None
+
+            async def stall():
+                await asyncio.Future()
+
+            with monkeypatch.context() as patch:
+                patch.setattr(stdin, "drain", stall)
+                async with asyncio.timeout(1):
+                    with pytest.raises(AdapterSendError, match="pipe did not drain"):
+                        await adapter.deliver(make_render("hello"))
+            assert not transport._pending
 
     async def test_budget_expiry_without_provenance_fails_honestly(
         self, make_adapter_context

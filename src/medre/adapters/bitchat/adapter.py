@@ -92,7 +92,7 @@ except ImportError:  # pragma: no cover - exercised only against older cores
     DeliveryAttemptProvenance = None  # type: ignore[assignment,misc]
 
 from medre.adapters.bitchat.codec import BitchatCodec
-from medre.adapters.bitchat.errors import BitchatConnectionError, BitchatSendError
+from medre.adapters.bitchat.errors import BitchatSendError
 from medre.adapters.bitchat.event_shape import BITCHAT_NATIVE_SCHEMA_VERSION
 from medre.adapters.bitchat.limits import PUBLIC_TEXT_BYTES
 from medre.adapters.bitchat.packet_classifier import (
@@ -111,7 +111,7 @@ from medre.adapters.bitchat.protocol import (
 from medre.adapters.bitchat.transport import BitchatSubprocessTransport
 from medre.config.adapters.bitchat import BitchatConfig
 
-_ADAPTER_VERSION = "0.1.0"
+_ADAPTER_VERSION = "0.3.0"
 
 _logger = logging.getLogger(__name__)
 
@@ -172,6 +172,8 @@ class BitchatAdapter(AdapterContract):
         self._starting: bool = False
         self._background_tasks: set[asyncio.Task[Any]] = set()
         self._transport: BitchatSubprocessTransport | None = None
+        self._stop_task: asyncio.Task[None] | None = None
+        self._feedback_tasks: set[asyncio.Future[Any]] = set()
 
         # Inbound counters (reset on restart).
         self._messages_seen: int = 0
@@ -231,7 +233,7 @@ class BitchatAdapter(AdapterContract):
     def _radio_ready(self) -> bool:
         """Whether the latest radio_state reported a working idle radio."""
         transport = self._transport
-        if transport is None or transport.radio_state is None:
+        if transport is None or not transport.running or transport.radio_state is None:
             return False
         return bool(transport.radio_state.ready)
 
@@ -299,7 +301,7 @@ class BitchatAdapter(AdapterContract):
         """
         if self._started:
             return
-        if self._starting:
+        if self._starting or self._stop_task is not None:
             raise RuntimeError("bitchat adapter startup is already in progress")
         if self._transport is not None:
             raise RuntimeError(
@@ -314,6 +316,7 @@ class BitchatAdapter(AdapterContract):
         self._starting = True
 
         epoch = self._callback_admission_epoch
+        health_epoch = self._health_lifecycle_epoch
         transport: BitchatSubprocessTransport | None = None
         try:
             transport = BitchatSubprocessTransport(
@@ -321,39 +324,27 @@ class BitchatAdapter(AdapterContract):
                 logger=ctx.logger,
                 on_message=self._on_message,
                 on_hello=self._on_hello,
-                on_radio_state=lambda state: self._on_radio_state(epoch, state),
+                on_radio_state=lambda state: self._on_radio_state(health_epoch, state),
                 on_send_result=self._on_late_send_result,
                 on_protocol_error=self._on_protocol_error,
+                on_exited=lambda _: self._on_backend_exit(health_epoch),
             )
             self._transport = transport
             await transport.start(self._config.startup_timeout_seconds)
-        except asyncio.CancelledError:
-            self._starting = False
-            raise
-        except Exception:
-            # Startup owns exactly what it installed: retire the child so
-            # no radio-owning process outlives a failed start.
-            self._starting = False
-            if transport is not None and self._transport is transport:
-                try:
-                    await transport.stop(
-                        shutdown_timeout=self._config.shutdown_timeout_seconds
-                    )
-                except Exception:
-                    pass
+        except (asyncio.CancelledError, Exception):
+            if self._stop_task is None and self._transport is transport:
                 self._transport = None
-                self._started = False
                 self.ctx = None
-                self._start_time = None
+                self._starting = False
             raise
 
-        if epoch != self._callback_admission_epoch:
+        if epoch != self._callback_admission_epoch or self._stop_task is not None:
             raise asyncio.CancelledError("bitchat startup was stopped or superseded")
 
         self._mark_started(ctx)
         self._started = True
         self._starting = False
-        self._report_native_health(epoch)
+        self._report_native_health(health_epoch)
         ctx.logger.info(
             "BitchatAdapter %s started (mode=%s, ready=%s)",
             self.adapter_id,
@@ -369,39 +360,46 @@ class BitchatAdapter(AdapterContract):
         still awaiting a terminal result are reported ``abandoned`` so
         core never keeps an unfinalizable attempt.
         """
-        if not self._started and self._transport is None:
-            return
+        if self._stop_task is None:
+            if not self._started and self._transport is None:
+                return
+            self._stop_task = asyncio.create_task(
+                self._stop_backend(max(0.0, timeout)), name="bitchat-adapter-stop"
+            )
+        await asyncio.shield(self._stop_task)
 
+    async def _stop_backend(self, timeout: float) -> None:
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout
         self._started = False
-        self._starting = False
         self._start_time = None
         self._last_health = None
         self._health_lifecycle_epoch += 1
-
-        await self._drain_background_tasks(timeout)
-
         self._callback_admission_epoch += 1
-        self._pending_callback_admissions = 0
-
-        if self._transport is not None:
-            shutdown_budget = min(float(timeout), self._config.shutdown_timeout_seconds)
-            try:
-                await self._transport.stop(shutdown_timeout=shutdown_budget)
-            except BitchatConnectionError as exc:
-                if self.ctx is not None:
+        try:
+            for task in self._background_tasks:
+                task.cancel()
+            if self._transport is not None:
+                await self._transport.stop(
+                    shutdown_timeout=min(timeout, self._config.shutdown_timeout_seconds)
+                )
+            self._fail_abandoned_deferred_sends()
+            tasks = self._background_tasks | self._feedback_tasks
+            if tasks:
+                _, pending = await asyncio.wait(
+                    tasks, timeout=max(0.0, deadline - loop.time())
+                )
+                if pending and self.ctx is not None:
                     self.ctx.logger.warning(
-                        "BitchatAdapter %s: backend shutdown was not clean (%s)",
-                        self.adapter_id,
-                        exc,
+                        "bitchat adapter stop budget expired with %d callbacks pending",
+                        len(pending),
                     )
+        finally:
             self._transport = None
-
-        abandoned_feedback = self._fail_abandoned_deferred_sends()
-        if abandoned_feedback:
-            await asyncio.wait(abandoned_feedback, timeout=max(0.0, timeout))
-        self._inbound_dedup.clear()
-        if self.ctx is not None:
-            self.ctx.logger.info("BitchatAdapter %s stopped", self.adapter_id)
+            self._starting = False
+            self._pending_callback_admissions = 0
+            self._inbound_dedup.clear()
+            self._stop_task = None
 
     def _reset_inbound_counters(self) -> None:
         """Zero every lifecycle-scoped counter and admission gate."""
@@ -438,6 +436,10 @@ class BitchatAdapter(AdapterContract):
                 self._radio_ready(),
             )
         self._report_native_health(epoch)
+
+    def _on_backend_exit(self, health_epoch: int) -> None:
+        self._report_native_health(health_epoch)
+        self._fail_abandoned_deferred_sends()
 
     def _on_protocol_error(self, detail: str) -> None:
         """Account a refused backend line without ever crashing."""
@@ -724,10 +726,17 @@ class BitchatAdapter(AdapterContract):
             await result.before_native_send()
 
         self._sends_submitted += 1
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + self._config.send_result_timeout_seconds
         try:
-            request_id = await transport.send_public(text)
-        except asyncio.CancelledError:
-            raise
+            async with asyncio.timeout_at(deadline):
+                request_id = await transport.send_public(text)
+        except TimeoutError as exc:
+            self._sends_failed += 1
+            raise AdapterSendError(
+                "backend command pipe did not drain before the send deadline",
+                transient=True,
+            ) from exc
         except BitchatSendError as exc:
             self._sends_failed += 1
             if exc.transient:
@@ -736,7 +745,7 @@ class BitchatAdapter(AdapterContract):
 
         try:
             send_result = await transport.wait_send(
-                request_id, self._config.send_result_timeout_seconds
+                request_id, max(0.0, deadline - loop.time())
             )
         except asyncio.TimeoutError:
             return await self._defer_or_fail_on_budget(result, request_id, channel)
@@ -905,50 +914,40 @@ class BitchatAdapter(AdapterContract):
                 ),
                 error=f"send_result {send_result.state}",
             )
+        self._schedule_feedback(sink, feedback)
+
+    def _schedule_feedback(self, sink, feedback) -> None:
         try:
-            feedback_task = asyncio.ensure_future(sink(feedback))
-        except Exception:
-            return
-
-        def _contain(done: asyncio.Task[Any]) -> None:
-            self._background_tasks.discard(done)
-            if done.cancelled() or done.exception() is None:
-                return
-            self._logger.warning(
-                "BitchatAdapter %s: delivery feedback sink rejected a "
-                "deferred finalization (%s)",
-                self.adapter_id,
-                type(done.exception()).__name__,
+            task = asyncio.ensure_future(sink(feedback))
+        except Exception as exc:
+            _logger.warning(
+                "delivery feedback sink rejected a deferred finalization (%s)",
+                type(exc).__name__,
             )
+            return
+        self._feedback_tasks.add(task)
+        task.add_done_callback(self._feedback_tasks.discard)
+        task.add_done_callback(_contain_feedback_exception)
 
-        feedback_task.add_done_callback(_contain)
-        self._background_tasks.add(feedback_task)
-
-    def _fail_abandoned_deferred_sends(self) -> list[asyncio.Task[None]]:
-        """Report deferred sends still pending at stop as ``abandoned``."""
+    def _fail_abandoned_deferred_sends(self) -> None:
+        """Finalize deferred work whose backend can no longer report a result."""
         sink = (
             getattr(self.ctx, "report_delivery_feedback", None)
             if self.ctx is not None
             else None
         )
-        tasks: list[asyncio.Task[None]] = []
         while self._deferred_by_request:
-            request_id, provenance = self._deferred_by_request.popitem()
+            _, provenance = self._deferred_by_request.popitem()
             self._sends_failed += 1
-            if sink is None:
-                continue
-            feedback_task = asyncio.ensure_future(
-                sink(
+            if sink is not None:
+                self._schedule_feedback(
+                    sink,
                     DeferredHandoffFailed(
                         attempt_provenance=provenance,
                         outcome="abandoned",
-                        error="adapter stopped with the send still in flight",
-                    )
+                        error="backend ended with the send still in flight",
+                    ),
                 )
-            )
-            feedback_task.add_done_callback(_contain_feedback_exception)
-            tasks.append(feedback_task)
-        return tasks
 
     # -- Inbound simulation (tests and smoke) --------------------------------
 
@@ -1070,24 +1069,6 @@ class BitchatAdapter(AdapterContract):
     def get_codec(self) -> BitchatCodec:
         """Return the adapter's codec."""
         return self._codec
-
-    # -- Background tasks ---------------------------------------------------
-
-    async def _drain_background_tasks(self, timeout: float = 5.0) -> None:
-        """Cancel and await all tracked background tasks."""
-        tasks = set(self._background_tasks)
-        for task in tasks:
-            task.cancel()
-        if tasks:
-            _, abandoned = await asyncio.wait(tasks, timeout=max(0.0, timeout))
-            if abandoned and self.ctx is not None:
-                self.ctx.logger.warning(
-                    "BitchatAdapter %s: %d inbound publications did not "
-                    "stop within the drain budget",
-                    self.adapter_id,
-                    len(abandoned),
-                )
-        self._background_tasks.clear()
 
 
 def _contain_feedback_exception(done: asyncio.Task[Any]) -> None:
