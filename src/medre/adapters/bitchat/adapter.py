@@ -196,10 +196,8 @@ class BitchatAdapter(AdapterContract):
         self._last_overflow_warning_at: float = float("-inf")
         self._callback_admission_epoch: int = 0
 
-        # Inbound dedup keyed by the backend's stable key; bounded
-        # OrderedDict with ownership tokens so a cancelled publication
-        # releases only its own provisional reservation.
-        self._inbound_dedup: OrderedDict[str, object] = OrderedDict()
+        self._inbound_dedup: OrderedDict[str, None] = OrderedDict()
+        self._pending_publications: dict[str, object] = {}
 
         # Outbound accounting.
         self._sends_submitted: int = 0
@@ -398,6 +396,7 @@ class BitchatAdapter(AdapterContract):
             self._transport = None
             self._starting = False
             self._pending_callback_admissions = 0
+            self._pending_publications.clear()
             self._inbound_dedup.clear()
             self._stop_task = None
 
@@ -417,6 +416,7 @@ class BitchatAdapter(AdapterContract):
         self._producer_overflow_count = 0
         self._producer_cancelled_before_admission_count = 0
         self._last_overflow_warning_at = float("-inf")
+        self._pending_publications.clear()
         self._inbound_dedup.clear()
         self._deferred_by_request.clear()
 
@@ -476,16 +476,15 @@ class BitchatAdapter(AdapterContract):
             return
         self._messages_relayed += 1
 
-        if event.key in self._inbound_dedup:
-            self._inbound_dedup.move_to_end(event.key)
-            self._dedup_suppressed += 1
+        if self._suppress_duplicate(event.key):
             return
 
         if not self._reserve_callback_slot():
             self._refuse_callback_admission()
             return
 
-        token = self._commit_dedup_key(event.key)
+        token = object()
+        self._pending_publications[event.key] = token
         publication_started = False
         epoch = self._callback_admission_epoch
         context = self.ctx
@@ -507,6 +506,7 @@ class BitchatAdapter(AdapterContract):
             if epoch == self._callback_admission_epoch:
                 self._release_callback_slot()
             if done.cancelled() and not publication_started:
+                self._release_dedup_key(event.key, token)
                 if epoch == self._callback_admission_epoch:
                     self._producer_cancelled_before_admission_count += 1
                 self._report_producer_pressure(
@@ -550,8 +550,7 @@ class BitchatAdapter(AdapterContract):
                 )
             self._release_dedup_key(event.key, token)
             return
-        if self.ctx is not None and self._started:
-            self._inbound_published += 1
+        self._finish_publication(event.key, token)
 
     # -- Bounded admission --------------------------------------------------
 
@@ -568,20 +567,27 @@ class BitchatAdapter(AdapterContract):
         if self._pending_callback_admissions > 0:
             self._pending_callback_admissions -= 1
 
-    def _commit_dedup_key(self, key: str) -> object:
-        """Commit a dedup key with an opaque ownership token."""
-        token: object = object()
-        self._inbound_dedup[key] = token
+    def _suppress_duplicate(self, key: str) -> bool:
+        if key in self._inbound_dedup:
+            self._inbound_dedup.move_to_end(key)
+        elif key not in self._pending_publications:
+            return False
+        self._dedup_suppressed += 1
+        return True
+
+    def _finish_publication(self, key: str, token: object) -> None:
+        if not self._release_dedup_key(key, token):
+            return
+        self._inbound_published += 1
+        self._inbound_dedup[key] = None
         if len(self._inbound_dedup) > _DEDUP_MAX_SIZE:
             self._inbound_dedup.popitem(last=False)
-        return token
 
-    def _release_dedup_key(self, key: str, token: object | None) -> bool:
-        """Release a provisional reservation only when still owned."""
-        if token is not None and self._inbound_dedup.get(key) is token:
-            del self._inbound_dedup[key]
-            return True
-        return False
+    def _release_dedup_key(self, key: str, token: object) -> bool:
+        if self._pending_publications.get(key) is not token:
+            return False
+        del self._pending_publications[key]
+        return True
 
     def _refuse_callback_admission(self) -> None:
         """Account a producer-side refusal; the identity stays retryable."""
@@ -983,15 +989,18 @@ class BitchatAdapter(AdapterContract):
             return
         self._messages_relayed += 1
 
-        if event.key in self._inbound_dedup:
-            self._inbound_dedup.move_to_end(event.key)
-            self._dedup_suppressed += 1
+        if self._suppress_duplicate(event.key):
             return
 
-        canonical = self._codec.decode(event, own_peer_id=self._gate.own_peer_id)
-        await self.publish_inbound(canonical)
-        self._inbound_published += 1
-        self._commit_dedup_key(event.key)
+        token = object()
+        self._pending_publications[event.key] = token
+        try:
+            canonical = self._codec.decode(event, own_peer_id=self._gate.own_peer_id)
+            await self.publish_inbound(canonical)
+        except (asyncio.CancelledError, Exception):
+            self._release_dedup_key(event.key, token)
+            raise
+        self._finish_publication(event.key, token)
 
     # -- Diagnostics --------------------------------------------------------
 

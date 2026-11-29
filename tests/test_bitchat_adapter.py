@@ -178,6 +178,34 @@ class TestIngressViaSimulate:
             assert len(inbound_collector.events) == 1
             assert adapter.diagnostics()["dedup_suppressed"] == 1
 
+    async def test_lru_pressure_keeps_in_flight_publication_reserved(
+        self, make_adapter_context, monkeypatch
+    ):
+        monkeypatch.setattr("medre.adapters.bitchat.adapter._DEDUP_MAX_SIZE", 1)
+        blocked = make_message_event(text="blocked")
+        arrived = asyncio.Event()
+        release = asyncio.Event()
+        async with running_adapter(make_adapter_context) as adapter:
+
+            async def publish(event):
+                if event.payload["body"] == "blocked":
+                    arrived.set()
+                    await release.wait()
+
+            assert adapter.ctx is not None
+            adapter.ctx.publish_inbound = publish
+            adapter._on_message(blocked)
+            await asyncio.wait_for(arrived.wait(), timeout=1)
+            await adapter.simulate_inbound(make_message_event(text="completed"))
+            await adapter.simulate_inbound(make_message_event(text="evicts completed"))
+            adapter._on_message(blocked)
+            assert adapter.diagnostics()["dedup_suppressed"] == 1
+            assert adapter.diagnostics()["pending_ingress_callbacks"] == 1
+            release.set()
+            assert await wait_until(
+                lambda: adapter.diagnostics()["inbound_published"] == 3
+            )
+
     async def test_own_echo_suppressed(self, make_adapter_context, inbound_collector):
         async with running_adapter(make_adapter_context) as adapter:
             await adapter.simulate_inbound(

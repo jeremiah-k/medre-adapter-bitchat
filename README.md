@@ -14,9 +14,9 @@ the Witchat workspace.
   through configured MEDRE routes.
 - **Native IDs for dedup.** The backend's stable message key
   (`bitchat.pub.v1:<sender>:<timestamp_ms>:<sha256(body)>`) is used
-  verbatim as the canonical event's native ref and the adapter dedup
-  identity: a native repeat cannot create a second inbound event, and
-  therefore never a second outbound route. Relay policy belongs to core.
+  verbatim for the canonical event. The adapter reserves in-flight
+  publications and caches 1,024 completed keys. MEDRE storage owns
+  deduplication across adapter restarts.
 - **Gossip history stays out of live forwarding.** Messages with
   `provenance: gossip` (replay markers) are not forwarded by default; a
   config flag may enable this later and none is built now.
