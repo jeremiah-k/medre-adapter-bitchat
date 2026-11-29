@@ -173,7 +173,15 @@ class FakeBitchatAdapter(AdapterContract):
                 f"got {type(result).__name__}. Use simulate_inbound() for "
                 f"the inbound path."
             )
-        channel = result.payload.get("channel", self._config.channel)
+        if result.radio_plan is not None:
+            raise AdapterPermanentError("bitchat does not implement radio plans")
+        if not isinstance(result.payload, dict) or not isinstance(
+            result.payload.get("text"), str
+        ):
+            raise AdapterPermanentError("bitchat rendered text must be a string")
+        channel = result.payload.get("channel")
+        if channel is None:
+            channel = self._config.channel
         if (
             result.target_adapter != self.adapter_id
             or result.target_channel not in (None, self._config.channel)
