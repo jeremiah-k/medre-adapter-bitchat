@@ -41,7 +41,7 @@ from medre.adapters.bitchat.errors import (
     BitchatProtocolError,
     BitchatSendError,
 )
-from medre.adapters.bitchat.limits import PROTOCOL_VERSION
+from medre.adapters.bitchat.limits import MAX_STDOUT_LINE_BYTES, PROTOCOL_VERSION
 from medre.adapters.bitchat.protocol import (
     Goodbye,
     HelloInfo,
@@ -224,6 +224,7 @@ class BitchatSubprocessTransport:
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.DEVNULL,
+                limit=MAX_STDOUT_LINE_BYTES,
             )
         except FileNotFoundError as exc:
             raise BitchatConnectionError(

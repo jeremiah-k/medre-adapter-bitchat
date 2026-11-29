@@ -8,7 +8,11 @@ import pytest
 
 from medre.adapters.bitchat import protocol
 from medre.adapters.bitchat.errors import BitchatProtocolError
-from medre.adapters.bitchat.limits import MAX_STDIN_LINE_BYTES
+from medre.adapters.bitchat.limits import (
+    MAX_STDIN_LINE_BYTES,
+    MAX_STDOUT_LINE_BYTES,
+    PUBLIC_TEXT_BYTES,
+)
 from medre.adapters.bitchat.protocol import (
     Goodbye,
     HelloInfo,
@@ -174,6 +178,20 @@ class TestSendResult:
         assert frame.links == ("l1", "l2")
         assert frame.key is not None
 
+    @pytest.mark.parametrize("missing", ["links", "key"])
+    def test_rejects_completed_handoff_without_evidence(self, missing):
+        result = {
+            "v": 1,
+            "type": "send_result",
+            "request_id": "r-7",
+            "state": "sent_local",
+            "key": "bitchat.pub.v1:abcd:1:" + "0b" * 32,
+            "links": ["l1"],
+        }
+        result.pop(missing)
+        with pytest.raises(BitchatProtocolError, match="sent_local requires"):
+            parse_line(json.dumps(result))
+
     def test_parses_partial_links_per_frame(self) -> None:
         frame = parse_line(
             json.dumps(
@@ -270,11 +288,29 @@ class TestRefusals:
         with pytest.raises(BitchatProtocolError):
             parse_line(json.dumps({"v": 1, "type": "telepathy"}))
 
+    def test_stdout_accepts_json_expansion_of_a_maximum_body(self) -> None:
+        text = "\u0001" * PUBLIC_TEXT_BYTES
+        line = json.dumps(
+            {
+                "v": 1,
+                "type": "message",
+                "key": "native-key",
+                "peer_id": "peer",
+                "timestamp_ms": 1,
+                "text": text,
+                "provenance": "live",
+            }
+        )
+        assert len(line) > MAX_STDIN_LINE_BYTES
+        parsed = parse_line(line)
+        assert isinstance(parsed, MessageEvent)
+        assert parsed.text == text
+
     def test_oversized_line_refused(self) -> None:
         big = json.dumps(
-            {"v": 1, "type": "radio_state", "pad": "x" * (MAX_STDIN_LINE_BYTES + 10)}
+            {"v": 1, "type": "radio_state", "pad": "x" * (MAX_STDOUT_LINE_BYTES + 10)}
         )
-        with pytest.raises(BitchatProtocolError):
+        with pytest.raises(BitchatProtocolError, match="line exceeds"):
             parse_line(big)
 
 
@@ -288,6 +324,10 @@ class TestEncoding:
             "request_id": "medre-send-1",
             "text": "hello mesh",
         }
+
+    def test_encode_send_public_refuses_invalid_utf8(self) -> None:
+        with pytest.raises(BitchatProtocolError, match="not valid UTF-8"):
+            encode_send_public("r", "\ud800")
 
     def test_encode_send_public_refuses_oversized_line(self) -> None:
         with pytest.raises(BitchatProtocolError):

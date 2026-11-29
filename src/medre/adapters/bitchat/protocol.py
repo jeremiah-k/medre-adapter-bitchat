@@ -41,7 +41,12 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from medre.adapters.bitchat.errors import BitchatProtocolError
-from medre.adapters.bitchat.limits import MAX_STDIN_LINE_BYTES, PROTOCOL_VERSION
+from medre.adapters.bitchat.identity import parse_message_key
+from medre.adapters.bitchat.limits import (
+    MAX_STDIN_LINE_BYTES,
+    MAX_STDOUT_LINE_BYTES,
+    PROTOCOL_VERSION,
+)
 
 __all__ = [
     "ADMISSION_REFUSED_STATES",
@@ -210,7 +215,11 @@ def encode_send_public(request_id: str, text: str) -> str:
             "text": text,
         }
     )
-    if len(line.encode("utf-8")) + 1 > MAX_STDIN_LINE_BYTES:
+    try:
+        size = len(line.encode("utf-8"))
+    except UnicodeEncodeError as exc:
+        raise BitchatProtocolError("send_public text is not valid UTF-8") from exc
+    if size > MAX_STDIN_LINE_BYTES:
         raise BitchatProtocolError(
             "send_public line exceeds the backend stdin bound of "
             f"{MAX_STDIN_LINE_BYTES} bytes; refusing before submission"
@@ -240,9 +249,9 @@ def parse_line(line: str) -> ParsedBackendFrame:
     wrong ``v``, an unknown ``type``, or a line that violates the bound.
     The subprocess never crashes on bad input; neither does the adapter.
     """
-    if len(line.encode("utf-8", "replace")) > MAX_STDIN_LINE_BYTES:
+    if len(line.encode("utf-8", "replace")) > MAX_STDOUT_LINE_BYTES:
         raise BitchatProtocolError(
-            f"backend line exceeds the {MAX_STDIN_LINE_BYTES} byte bound"
+            f"backend line exceeds the {MAX_STDOUT_LINE_BYTES} byte bound"
         )
     try:
         raw = json.loads(line)
@@ -370,6 +379,11 @@ def _parse_send_result(raw: dict[str, Any]) -> SendResult:
     key = raw.get("key")
     if key is not None and not isinstance(key, str):
         raise BitchatProtocolError("send_result key must be a string or null")
+    links = _str_list(raw.get("links"))
+    if state == "sent_local" and (parse_message_key(key) is None or not any(links)):
+        raise BitchatProtocolError(
+            "sent_local requires a native message key and at least one link"
+        )
     links_per_frame_raw = raw.get("links_per_frame")
     links_per_frame: tuple[tuple[str, ...], ...] = ()
     if isinstance(links_per_frame_raw, list):
@@ -380,7 +394,7 @@ def _parse_send_result(raw: dict[str, Any]) -> SendResult:
         request_id=request_id,
         state=str(state),
         key=key,
-        links=_str_list(raw.get("links")),
+        links=links,
         links_per_frame=links_per_frame,
     )
 

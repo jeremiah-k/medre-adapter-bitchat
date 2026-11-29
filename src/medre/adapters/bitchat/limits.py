@@ -17,6 +17,10 @@ MAX_STDIN_LINE_BYTES = 65536
 """Backend stdin line bound (64 KiB); larger requests are refused with an
 ``error`` event, so the transport checks before writing."""
 
+MAX_STDOUT_LINE_BYTES = 256 * 1024
+"""Reader bound allowing a 32 KiB body at six JSON bytes per character
+plus its frame metadata."""
+
 PROTOCOL_VERSION = 1
 """Headless public-mesh protocol version this adapter implements."""
 
