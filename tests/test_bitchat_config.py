@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import sys
+
 import pytest
 
 from medre.adapters.bitchat.limits import (
-    DEFAULT_SUBPROCESS_BACKEND_COMMAND,
     FAKE_BACKEND_MODULE,
     PUBLIC_TEXT_BYTES,
 )
@@ -23,17 +24,20 @@ def test_minimal_fake_config_validates() -> None:
 def test_fake_command_spawns_bundled_backend() -> None:
     config = BitchatConfig(adapter_id="b1").validate()
     argv = config.effective_backend_command()
-    assert argv[0].endswith("python") or argv[0].endswith("python3")
+    assert argv[0] == sys.executable
     assert argv[1] == "-I"
     assert argv[2] == "-m"
     assert argv[3] == FAKE_BACKEND_MODULE
 
 
-def test_subprocess_default_uses_documented_location() -> None:
-    config = BitchatConfig(adapter_id="b1", connection_type="subprocess").validate()
-    assert config.effective_backend_command() == list(
-        DEFAULT_SUBPROCESS_BACKEND_COMMAND
-    )
+def test_subprocess_requires_an_explicit_command() -> None:
+    with pytest.raises(BitchatConfigError, match="backend_command is required"):
+        BitchatConfig(adapter_id="b1", connection_type="subprocess").validate()
+
+
+def test_node_config_must_be_a_mapping() -> None:
+    with pytest.raises(BitchatConfigError, match="node_config must be a mapping"):
+        BitchatConfig(adapter_id="b1", node_config=None).validate()  # type: ignore[arg-type]
 
 
 def test_subprocess_custom_command_is_preserved() -> None:

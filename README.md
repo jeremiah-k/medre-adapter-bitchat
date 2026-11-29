@@ -41,14 +41,14 @@ maintainer fork's `feat/headless-public-mesh` branch — see
 [docs/BACKEND.md](docs/BACKEND.md) for the revision history, the
 reproduction steps, and the contract mapping. The adapter performs no
 network fetches for the backend: the operator supplies the binary path
-via `backend_command`, defaulting to the documented build location.
+via `backend_command`.
 Stock Bitchat phones remain the reference clients for interoperability
 qualification.
 
 ## Testing without hardware
 
-Every default test runs the real `BitchatAdapter` against a bundled
-deterministic fake backend process (`medre.adapters.bitchat.fake_backend`)
+The default suite covers adapter behavior, configuration, and routing.
+Subprocess tests use a bundled deterministic fake backend (`medre.adapters.bitchat.fake_backend`)
 that speaks the same v1 contract with no Bluetooth and no hardware.
 Supplementary tests that spawn the real pinned binary live behind the
 `bitchat_real` marker and skip cleanly when the binary is absent or the

@@ -31,7 +31,6 @@ from pathlib import Path
 import pytest
 
 from medre.adapters.bitchat.errors import BitchatConnectionError
-from medre.adapters.bitchat.limits import DEFAULT_SUBPROCESS_BACKEND_COMMAND
 from medre.adapters.bitchat.transport import BitchatSubprocessTransport
 
 pytestmark = pytest.mark.bitchat_real
@@ -46,23 +45,19 @@ _logger = logging.getLogger("test.bitchat_real")
 RADIO_WARMUP_BUDGET = 10.0
 
 
-def _backend_binary() -> Path:
-    override = os.environ.get("BITCHAT_BACKEND_BIN")
-    if override:
-        return Path(override)
-    return Path(DEFAULT_SUBPROCESS_BACKEND_COMMAND[0])
-
-
 @pytest.fixture
-def backend_command() -> list[str] | None:
-    """The real backend argv, or ``None`` when the binary is absent."""
-    binary = _backend_binary()
+def backend_command() -> list[str]:
+    """Return argv for the explicitly selected real backend."""
+    configured = os.environ.get("BITCHAT_BACKEND_BIN")
+    if not configured:
+        pytest.skip("set BITCHAT_BACKEND_BIN to the qualified Witchat binary")
+    binary = Path(configured).resolve()
     if not binary.exists():
         pytest.skip(
             f"pinned Witchat backend binary not found at {binary}; "
             "see docs/BACKEND.md"
         )
-    argv = [str(binary), *DEFAULT_SUBPROCESS_BACKEND_COMMAND[1:]]
+    argv = [str(binary), "--headless-mesh"]
     if os.environ.get("BITCHAT_BACKEND_EXTRA_ARGS"):
         argv += os.environ["BITCHAT_BACKEND_EXTRA_ARGS"].split()
     return argv

@@ -19,8 +19,8 @@ Validation rules
 ----------------
 - ``adapter_id`` must be non-empty.
 - ``connection_type`` must be ``"fake"`` or ``"subprocess"``.
-- ``backend_command`` when provided must be a non-empty list of non-empty
-  strings (argv; no shell interpolation).
+- Subprocess mode requires ``backend_command`` as a non-empty argv list.
+  Fake mode uses the bundled backend.
 - ``channel`` must be a non-empty string; it names the single public mesh
   room this adapter serves (default ``"#mesh"``).
 - ``max_text_bytes`` must be a positive integer (``bool`` rejected
@@ -50,7 +50,6 @@ from medre.core.rendering.attribution import (
 
 from medre.adapters.bitchat.limits import (
     DEFAULT_CHANNEL,
-    DEFAULT_SUBPROCESS_BACKEND_COMMAND,
     FAKE_BACKEND_MODULE,
     PUBLIC_TEXT_BYTES,
 )
@@ -79,12 +78,8 @@ class BitchatConfig:
         binary through ``backend_command``.
     backend_command:
         Explicit argv used to spawn the backend when *connection_type* is
-        ``"subprocess"``. When ``None`` the documented default Witchat
-        location and flags apply. The adapter never downloads, builds, or
-        fetches the binary; a missing backend fails startup with an honest
-        connection error. Must not be combined with ``connection_type=
-        "fake"`` (the fake selection ignores it), which is rejected so a
-        typo cannot silently run a real radio.
+        ``"subprocess"``. The adapter uses the supplied argv directly.
+        Fake mode always uses the bundled backend.
     channel:
         The single public mesh room this adapter serves. The Witchat
         headless interface carries public broadcast text; MEDRE addresses
@@ -157,6 +152,10 @@ class BitchatConfig:
                 f"connection_type must be 'fake' or 'subprocess', "
                 f"got {self.connection_type!r}"
             )
+        if self.connection_type == "subprocess" and self.backend_command is None:
+            raise BitchatConfigError(
+                "backend_command is required for connection_type 'subprocess'"
+            )
         if self.backend_command is not None:
             if self.connection_type == "fake":
                 raise BitchatConfigError(
@@ -164,7 +163,7 @@ class BitchatConfig:
                     "'subprocess'; the fake selection always runs the "
                     "bundled in-repo backend"
                 )
-            if not isinstance(self.backend_command, list) or not (self.backend_command):
+            if not isinstance(self.backend_command, list) or not self.backend_command:
                 raise BitchatConfigError(
                     "backend_command must be a non-empty list of strings"
                 )
@@ -244,6 +243,8 @@ class BitchatConfig:
                     "identity must be a non-empty string when provided"
                 )
 
+        if not isinstance(self.node_config, dict):
+            raise BitchatConfigError("node_config must be a mapping")
         _forbidden = _FORBIDDEN_SECRET_KEYS & self.node_config.keys()
         if _forbidden:
             raise BitchatConfigError(
@@ -266,11 +267,12 @@ class BitchatConfig:
         ``"fake"`` always returns the bundled in-repo fake backend,
         launched isolated (``-I``) from the installed package. Both spawn
         forms run the backend as a plain child process — no shell, no
-        network fetch. ``"subprocess"`` returns ``backend_command`` or the
-        documented default Witchat headless command.
+        network fetch.
         """
         if self.connection_type == "fake":
             return [sys.executable, "-I", "-m", FAKE_BACKEND_MODULE]
-        if self.backend_command is not None:
-            return list(self.backend_command)
-        return list(DEFAULT_SUBPROCESS_BACKEND_COMMAND)
+        if self.backend_command is None:
+            raise BitchatConfigError(
+                "backend_command is required for connection_type 'subprocess'"
+            )
+        return list(self.backend_command)

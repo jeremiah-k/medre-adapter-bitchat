@@ -1,49 +1,42 @@
 # Witchat backend pin
 
 The `bitchat` adapter drives one Witchat headless public-mesh backend
-subprocess (`witchat --headless-mesh`). The adapter performs no network
-fetches for the backend: the operator supplies the binary through
-`backend_command` in the adapter config, which defaults to the documented
-local build location below.
+subprocess (`witchat --headless-mesh`). Build the tested source and set
+`backend_command` in the adapter configuration.
 
 ## Tested revision
 
-- **Repository:** Witchat (MIT), maintainer fork branch
-  `feat/headless-public-mesh` on `jkfork`
-- **Tested revision:** `f96e7366ca0e3d4c94a65e8815796942cf7bacfc`
-- **History at that revision:** `c8dc5ad` fixes signature verification
-  for compressed and fragmented sends (phone-originated long messages
-  previously arrived `verified: false`; decode now keeps the
-  originator's wire payload bytes for the signing preimage), and
-  `f96e736` drops unused manifest entries. The backend workspace gates at
-  this revision: 388 tests passed, 0 failed, `clippy -D warnings` clean.
-- **Phase-1 phone gate:** two-way public text with a stock Android phone
-  was proven at the earlier `7fcf711` revision; the two revisions above
-  are radio-verification fixes on top of that proven path.
+[Witchat `f96e736`](https://github.com/jeremiah-k/witchat/tree/f96e7366ca0e3d4c94a65e8815796942cf7bacfc)
+passed two-way public text tests with the stock Android Bitchat app. A
+728-character phone message reassembled byte-for-byte and its signature
+was verified. Adapter tests using a real controller also exercised local
+send results and radio release with an idle radio.
 
-Report this revision with any adapter result that depends on the headless
-interface. A backend that moves without re-verification invalidates the
-send-evidence mapping below.
+Use the full revision in qualification records.
 
-## Reproduce the binary
+## Build and configure
+
+Build on a Linux host with BlueZ, the D-Bus development libraries and a
+Rust toolchain. The account running MEDRE needs permission to use the
+Bluetooth controller through BlueZ.
 
 ```bash
-cd ~/dev/bitchat/witchat-headless
-git checkout f96e7366ca0e3d4c94a65e8815796942cf7bacfc
-cargo build --locked
-# binary: target/debug/witchat
-./target/debug/witchat --headless-mesh            # advertise + scan (both roles)
-./target/debug/witchat --headless-mesh --no-advertise   # central-only
+git clone https://github.com/jeremiah-k/witchat.git
+cd witchat
+git switch --detach f96e7366ca0e3d4c94a65e8815796942cf7bacfc
+cargo build --locked --release --bin witchat
 ```
 
-The adapter's default `backend_command` for
-`connection_type="subprocess"` is
-`/home/jeremiah/dev/bitchat/witchat-headless/target/debug/witchat
---headless-mesh`. Override it in the adapter config when the binary lives
-elsewhere; never point it at a version whose revision you have not
-recorded. `connection_type="fake"` ignores `backend_command` entirely and
-runs the bundled deterministic fake backend
-(`medre.adapters.bitchat.fake_backend`) — no Bluetooth, no hardware.
+Set the command in the Bitchat adapter block. Use the absolute location of
+the release binary as it appears to the MEDRE process.
+
+```yaml
+connection_type: subprocess
+backend_command: [/opt/witchat/witchat, --headless-mesh]
+```
+
+Add `--no-advertise` to run in central-only mode. Use
+`connection_type: fake` for the bundled test backend.
 
 ## Contract source of truth
 
@@ -63,4 +56,4 @@ awaited), and the send-result mapping lives in `adapter.py`:
 | `send_result` `no_link`/`no_radio`/`overflow`/`partial`/`uncertain` | honest transient failure                                                                |
 | `send_result` `too_large`/`invalid`                                 | permanent payload refusal                                                               |
 | `send_result` `queued` only at the deliver budget                   | deferred contract with attempt provenance, terminal fact via `report_delivery_feedback` |
-| `goodbye` `radio_released`                                          | clean shutdown; awaited, never SIGKILL first                                            |
+| `goodbye` `radio_released`                                          | positive evidence of clean radio release                                                |
