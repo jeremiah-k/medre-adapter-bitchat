@@ -136,7 +136,7 @@ class FakeBitchatAdapter(AdapterContract):
             adapter_id=self.adapter_id,
             platform=self.platform,
             role=self.role,
-            version="0.1.0",
+            version="0.3.0",
             capabilities=self._capabilities,
             health="healthy" if self._started else "unknown",
         )
@@ -173,10 +173,23 @@ class FakeBitchatAdapter(AdapterContract):
                 f"got {type(result).__name__}. Use simulate_inbound() for "
                 f"the inbound path."
             )
+        channel = result.payload.get("channel", self._config.channel)
+        if (
+            result.target_adapter != self.adapter_id
+            or result.target_channel not in (None, self._config.channel)
+            or channel != self._config.channel
+        ):
+            raise AdapterPermanentError(
+                "fake Bitchat target differs from the configured mesh"
+            )
         if self._deliver_failure:
+            self._deliver_failure = False
             raise AdapterSendError(
                 "FakeBitchatAdapter: simulated send failure", transient=True
             )
+
+        if result.before_native_send is not None:
+            await result.before_native_send()
 
         self.delivered_payloads.append(result)
         if len(self.delivered_payloads) > _MAX_FAKE_HISTORY:
@@ -184,9 +197,8 @@ class FakeBitchatAdapter(AdapterContract):
                 : len(self.delivered_payloads) - _MAX_FAKE_HISTORY
             ]
 
-        channel = str(result.payload.get("channel", self._config.channel))
         return AdapterHandoffResult(
-            native_channel_id=channel,
+            native_channel_id=self._config.channel,
             confirmation_level="local_transport",
             note="fake adapter — simulated completed local BLE handoff",
             metadata={

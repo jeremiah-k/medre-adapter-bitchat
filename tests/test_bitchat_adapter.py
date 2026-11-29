@@ -614,3 +614,30 @@ class TestSimulateLifecycle:
         await adapter.stop(timeout=5.0)
         await adapter.simulate_inbound(make_message_event())
         assert inbound_collector.events == []
+
+
+async def test_in_memory_fake_obeys_target_and_before_send_contract():
+    from medre.adapters.fakes.bitchat import FakeBitchatAdapter
+
+    adapter = FakeBitchatAdapter(adapter_id="b1")
+    adapter.set_deliver_failure()
+    with pytest.raises(AdapterSendError, match="simulated send failure"):
+        await adapter.deliver(make_render("first"))
+
+    async def deny():
+        raise RuntimeError("denied before handoff")
+
+    refused = RenderingResult(
+        event_id="evt-1",
+        target_adapter="b1",
+        target_channel="#mesh",
+        payload={"text": "second"},
+        before_native_send=deny,
+    )
+    with pytest.raises(RuntimeError, match="denied before handoff"):
+        await adapter.deliver(refused)
+    with pytest.raises(AdapterPermanentError, match="target differs"):
+        await adapter.deliver(make_render("foreign", adapter_id="another"))
+    assert not adapter.delivered_payloads
+    await adapter.deliver(make_render("accepted"))
+    assert len(adapter.delivered_payloads) == 1
