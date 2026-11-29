@@ -672,8 +672,7 @@ class BitchatAdapter(AdapterContract):
         ------
         AdapterPermanentError
             Non-RenderingResult input, malformed payload, channel
-            mismatch, core-bound delivery without its native handoff
-            grant, or a backend payload refusal (``too_large`` /
+            mismatch, foreign attempt provenance, or a backend payload refusal (``too_large`` /
             ``invalid``).
         AdapterSendError
             Backend not running, refused submission, budget expiry
@@ -730,8 +729,8 @@ class BitchatAdapter(AdapterContract):
                 raise AdapterPermanentError(
                     "core-bound bitchat adapter differs from durable target"
                 )
-            if (result.attempt_provenance.target_channel or None) != (
-                result.target_channel or None
+            if (result.attempt_provenance.target_channel or self._config.channel) != (
+                result.target_channel or self._config.channel
             ):
                 raise AdapterPermanentError(
                     "core-bound bitchat channel differs from durable target"
@@ -767,7 +766,7 @@ class BitchatAdapter(AdapterContract):
                 request_id, max(0.0, deadline - loop.time())
             )
         except asyncio.TimeoutError:
-            return await self._defer_or_fail_on_budget(result, request_id, channel)
+            return self._defer_or_fail_on_budget(transport, result, request_id, channel)
         except asyncio.CancelledError:
             raise
         except BitchatSendError as exc:
@@ -837,8 +836,9 @@ class BitchatAdapter(AdapterContract):
             transient=True,
         )
 
-    async def _defer_or_fail_on_budget(
+    def _defer_or_fail_on_budget(
         self,
+        transport: BitchatSubprocessTransport,
         result: RenderingResult,
         request_id: str,
         channel: str,
@@ -851,6 +851,7 @@ class BitchatAdapter(AdapterContract):
             else None
         )
         if provenance is None or sink is None:
+            transport.forget_send(request_id)
             self._sends_failed += 1
             raise AdapterSendError(
                 "no terminal send result within the configured budget and "

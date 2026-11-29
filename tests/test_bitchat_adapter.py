@@ -435,12 +435,15 @@ class TestSendMapping:
             async def stall():
                 await asyncio.Future()
 
+            writes = []
             with monkeypatch.context() as patch:
                 patch.setattr(stdin, "drain", stall)
+                patch.setattr(stdin, "write", writes.append)
                 async with asyncio.timeout(1):
                     with pytest.raises(AdapterSendError, match="pipe did not drain"):
                         await adapter.deliver(make_render("hello"))
             assert not transport._pending
+            assert writes == []
 
     async def test_budget_expiry_without_provenance_fails_honestly(
         self, make_adapter_context

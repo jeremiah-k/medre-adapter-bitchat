@@ -54,6 +54,7 @@ import argparse
 import hashlib
 import json
 import sys
+import threading
 import time
 from typing import Any
 
@@ -101,7 +102,8 @@ class FakeBackend:
         self.echo_sends = echo_sends
         self._stdin = stdin
         self._stdout = stdout
-        self._in_flight: dict[str, dict[str, Any]] = {}
+        self._lock = threading.Lock()
+        self._in_flight: dict[str, tuple[threading.Timer, str]] = {}
         self._sends_seen = 0
         self._goodbye_sent = False
         self.exit_code: int | None = None
@@ -164,10 +166,24 @@ class FakeBackend:
             }
         )
 
-    def emit_goodbye(self, reason: str, radio_released: bool = True) -> None:
+    def emit_goodbye(
+        self, reason: str, radio_released: bool = True, *, abandon: bool = False
+    ) -> None:
         if self._goodbye_sent:
             return
         self._goodbye_sent = True
+        for request_id, (timer, key) in self._in_flight.items():
+            timer.cancel()
+            if not abandon:
+                self.emit(
+                    {
+                        "type": "send_result",
+                        "request_id": request_id,
+                        "state": "uncertain",
+                        "key": key,
+                    }
+                )
+        self._in_flight.clear()
         self.emit(
             {
                 "type": "goodbye",
@@ -230,7 +246,7 @@ class FakeBackend:
                 ),
             )
         elif frame_type == "fake_exit":
-            self.emit_goodbye("requested", radio_released=True)
+            self.emit_goodbye("requested", radio_released=True, abandon=True)
             code = raw.get("code")
             self.exit_code = code if isinstance(code, int) else 0
         else:
@@ -296,13 +312,29 @@ class FakeBackend:
         self._sends_seen += 1
         timestamp_ms = int(time.time() * 1000)
         key = self.stable_key(self.peer_id, timestamp_ms, text)
-        self._in_flight[request_id] = {"text": text, "key": key}
-        # Queue admission is immediate and provable; the terminal result
-        # follows after the configured delay (zero by default).
         self.emit({"type": "send_result", "request_id": request_id, "state": "queued"})
-        if self.send_delay_ms > 0:
-            time.sleep(self.send_delay_ms / 1000.0)
-        self.emit_terminal(request_id, text, key, timestamp_ms)
+        if self.send_delay_ms == 0:
+            self.emit_terminal(request_id, text, key, timestamp_ms)
+            return
+        timer = threading.Timer(
+            self.send_delay_ms / 1000.0,
+            self.finish_delayed,
+            args=(request_id, text, key, timestamp_ms),
+        )
+        timer.daemon = True
+        self._in_flight[request_id] = (timer, key)
+        timer.start()
+
+    def finish_delayed(
+        self, request_id: str, text: str, key: str, timestamp_ms: int
+    ) -> None:
+        with self._lock:
+            if request_id in self._in_flight:
+                try:
+                    self.emit_terminal(request_id, text, key, timestamp_ms)
+                except OSError:
+                    # The controller no longer consumes terminal output.
+                    pass
 
     def emit_terminal(
         self, request_id: str, text: str, key: str, timestamp_ms: int
@@ -398,13 +430,15 @@ class FakeBackend:
                 line = line.rstrip("\n").rstrip("\r")
                 if not line:
                     continue
-                self.handle_line(line)
-                if self.exit_code is not None:
-                    break
+                with self._lock:
+                    self.handle_line(line)
+                    if self.exit_code is not None:
+                        break
             else:
                 # stdin EOF without an explicit shutdown command.
-                self.emit_goodbye("eof", radio_released=True)
-                self.exit_code = 0
+                with self._lock:
+                    self.emit_goodbye("eof", radio_released=True)
+                    self.exit_code = 0
         except (BrokenPipeError, OSError):
             # stdout died; exit without pretending the radio was released.
             return 4

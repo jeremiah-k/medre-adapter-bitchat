@@ -119,14 +119,15 @@ class BitchatSubprocessTransport:
         self._radio_state: RadioState | None = None
         self._goodbye: Goodbye | None = None
         self._pending: dict[str, _PendingSend] = {}
+        self._stdin_lock = asyncio.Lock()
         self._protocol_error_count: int = 0
         self._started: bool = False
         self._stop_task: asyncio.Task[None] | None = None
         self._reader_ended = False
 
-        self._hello_event = asyncio.Event()
         self._message_dispatch = asyncio.Event()
         self._messages_enabled = False
+        self._hello_event = asyncio.Event()
         self._radio_state_event = asyncio.Event()
         self._goodbye_event = asyncio.Event()
 
@@ -209,9 +210,9 @@ class BitchatSubprocessTransport:
                     or self._stop_task is not None
                 ):
                     raise BitchatConnectionError("backend exited during startup")
-        except TimeoutError as exc:
                 self._messages_enabled = True
                 self._message_dispatch.set()
+        except TimeoutError as exc:
             await self.stop(shutdown_timeout=startup_timeout)
             raise BitchatConnectionError(
                 f"backend handshake not observed within {startup_timeout}s"
@@ -251,8 +252,8 @@ class BitchatSubprocessTransport:
 
     async def stop(self, shutdown_timeout: float) -> None:
         """Own one shutdown and keep draining stdout until the child exits."""
-        if self._stop_task is None and self._spawn_task is not None:
         self._message_dispatch.set()
+        if self._stop_task is None and self._spawn_task is not None:
             self._stop_task = asyncio.create_task(
                 self._stop_process(self._spawn_task, max(0.0, shutdown_timeout)),
                 name="bitchat-backend-stop",
@@ -325,10 +326,10 @@ class BitchatSubprocessTransport:
                         self._logger.warning(
                             "bitchat backend did not reap within the stop budget"
                         )
-
                         # A child created after the public deadline still
                         # belongs to this cleanup task until it is reaped.
                         await process.wait()
+
         if self._reader_task is not None:
             try:
                 async with asyncio.timeout_at(deadline):
@@ -367,38 +368,41 @@ class BitchatSubprocessTransport:
         same refusal the backend itself would apply, applied before the
         wire.
         """
-        if not self.running:
+        async with self._stdin_lock:
+            stdin = self._running_stdin()
+            request_id = protocol.new_send_request_id()
+            try:
+                line = protocol.encode_send_public(request_id, text)
+            except BitchatProtocolError as exc:
+                raise BitchatSendError(str(exc), transient=False) from exc
+            # Drain previously buffered bytes before this command. Once write
+            # returns, only the backend's protocol can resolve this send.
+            try:
+                await stdin.drain()
+                stdin = self._running_stdin()
+                future: asyncio.Future[SendResult] = (
+                    asyncio.get_running_loop().create_future()
+                )
+                self._pending[request_id] = _PendingSend(request_id, future)
+                stdin.write((line + "\n").encode("utf-8"))
+            except OSError as exc:
+                self.forget_send(request_id)
+                raise BitchatSendError("backend stdin refused the send") from exc
+            return request_id
+
+    def _running_stdin(self) -> asyncio.StreamWriter:
+        if not self.running or self._process is None or self._process.stdin is None:
             raise BitchatSendError("bitchat backend is not running", transient=True)
-        process = self._process
-        if process is None or process.stdin is None:
-            raise BitchatSendError("backend stdin is unavailable", transient=True)
-        request_id = protocol.new_send_request_id()
-        try:
-            line = protocol.encode_send_public(request_id, text)
-        except BitchatProtocolError as exc:
-            raise BitchatSendError(str(exc), transient=False) from exc
-        future: asyncio.Future[SendResult] = asyncio.get_running_loop().create_future()
-        self._pending[request_id] = _PendingSend(request_id=request_id, future=future)
-        try:
-            process.stdin.write((line + "\n").encode("utf-8"))
-            await process.stdin.drain()
-        except asyncio.CancelledError:
-            self._pending.pop(request_id, None)
-            if future.done() and not future.cancelled():
-                future.exception()
-            else:
-                future.cancel()
-            raise
-        except (BrokenPipeError, ConnectionResetError, OSError) as exc:
-            self._pending.pop(request_id, None)
-            if future.done() and not future.cancelled():
-                future.exception()
-            else:
-                future.cancel()
-            raise BitchatSendError(
-                f"backend stdin refused the send: {exc}", transient=True
-            ) from exc
-        return request_id
+        return self._process.stdin
+
+    def forget_send(self, request_id: str) -> None:
+        pending = self._pending.pop(request_id, None)
+        if pending is None:
+            return
+        if pending.future.done() and not pending.future.cancelled():
+            pending.future.exception()
+        else:
+            pending.future.cancel()
 
     async def wait_send(self, request_id: str, timeout: float) -> SendResult:
         """Wait for one send's terminal result within *timeout* seconds.
@@ -494,10 +498,6 @@ class BitchatSubprocessTransport:
                 except BitchatProtocolError as exc:
                     self._record_protocol_error(str(exc))
                     continue
-                self._dispatch(frame)
-        finally:
-            self._reader_ended = True
-            self._goodbye_event.set()
                 if isinstance(frame, MessageEvent):
                     if (
                         not self._hello_event.is_set()
@@ -510,6 +510,10 @@ class BitchatSubprocessTransport:
                     await self._message_dispatch.wait()
                     if not self._messages_enabled:
                         continue
+                self._dispatch(frame)
+        finally:
+            self._reader_ended = True
+            self._goodbye_event.set()
             self._hello_event.set()
             self._radio_state_event.set()
             self._fail_pending_sends()
@@ -565,14 +569,15 @@ class BitchatSubprocessTransport:
         pending = self._pending.get(error.request_id)
         if pending is None:
             return
-        if not pending.claimed:
-            self._pending.pop(error.request_id, None)
-            pending.future.cancel()
+        if pending.queued:
+            # An admitted request must complete with a terminal send_result.
+            # A command error cannot revoke its earlier admission.
+            self._record_protocol_error("command error for an admitted send")
             return
         if not pending.future.done():
             pending.future.set_exception(
                 BitchatSendError(
-                    f"backend refused the send: {error.reason or 'error'}",
+                    "backend refused the send",
                     transient=False,
                 )
             )

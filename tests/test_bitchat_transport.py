@@ -96,7 +96,7 @@ async def test_message_frames_reach_the_message_callback(fake_backend):
                 "timestamp_ms": 1700000000000,
             },
         )
-        await wait_until(lambda: len(received) == 1, timeout=3.0)
+        assert await wait_until(lambda: len(received) == 1, timeout=3.0)
         assert received[0].text == "mesh text"
         assert received[0].key.startswith("bitchat.pub.v1:")
         assert received[0].provenance == "live"
@@ -225,10 +225,10 @@ async def test_protocol_violations_are_counted_not_fatal(fake_backend):
     )
     await transport.start(startup_timeout=5.0)
     try:
-        # The fake answers unknown types with an error event; the contract
-        # path counts any refused line without crashing.
-        await backend_write(transport, {"v": 1, "type": "not_a_real_type"})
-        await asyncio.sleep(0.1)
+        await backend_write(
+            transport, {"v": 1, "type": "fake_emit", "text": "hello", "key": "invalid"}
+        )
+        assert await wait_until(lambda: transport.protocol_error_count == 1)
         assert transport.running
         # The transport stays usable for a real send afterwards.
         request_id = await transport.send_public("still alive")
@@ -238,7 +238,7 @@ async def test_protocol_violations_are_counted_not_fatal(fake_backend):
         await transport.stop(shutdown_timeout=3.0)
 
 
-async def test_reused_request_id_returns_error_and_keeps_original(fake_backend):
+async def test_unclaimed_terminal_result_reaches_callback(fake_backend):
     unclaimed: list[SendResult] = []
     transport = BitchatSubprocessTransport(
         command=fake_backend.argv,
@@ -251,10 +251,7 @@ async def test_reused_request_id_returns_error_and_keeps_original(fake_backend):
         first = await transport.send_public("first")
         result = await transport.wait_send(first, timeout=5.0)
         assert result.state == "sent_local"
-        # The adapter never reuses IDs; driving the raw frame through the
-        # child's stdin confirms the fake keeps the contract the
-        # transport relies on. The unknown request_id reaches the
-        # unclaimed-result callback.
+        # Direct test input produces a terminal result the transport does not own.
         await backend_write(
             transport,
             {"v": 1, "type": "send_public", "request_id": "probe", "text": "x"},
@@ -353,6 +350,26 @@ async def test_shutdown_reaps_child_with_a_stalled_command_pipe(
     await asyncio.wait_for(transport.stop(shutdown_timeout=0.2), timeout=2)
     assert transport.returncode is not None
     assert not transport.running
+
+
+async def test_active_id_refusal_does_not_resolve_the_original(fake_backend_factory):
+    backend = await fake_backend_factory(send_delay_ms=500)
+    await backend.aclose()
+    transport = BitchatSubprocessTransport(
+        command=backend.argv, logger=_logger, on_message=lambda event: None
+    )
+    await transport.start(startup_timeout=2)
+    try:
+        request_id = await transport.send_public("original")
+        assert await wait_until(lambda: transport._pending[request_id].queued)
+        await backend_write(
+            transport,
+            {"v": 1, "type": "send_public", "request_id": request_id, "text": "other"},
+        )
+        assert await wait_until(lambda: transport.protocol_error_count == 1)
+        assert (await transport.wait_send(request_id, timeout=2)).state == "sent_local"
+    finally:
+        await transport.stop(shutdown_timeout=2)
 
 
 async def test_stop_budget_keeps_ownership_of_a_late_spawn(fake_backend, monkeypatch):
