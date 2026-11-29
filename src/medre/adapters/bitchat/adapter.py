@@ -297,26 +297,27 @@ class BitchatAdapter(AdapterContract):
             If a start is already in flight or a previous lifecycle
             still holds a transport.
         """
+        if self._starting or self._stop_task is not None:
+            raise RuntimeError(
+                "bitchat adapter lifecycle change is already in progress"
+            )
         if self._started:
             return
-        if self._starting or self._stop_task is not None:
-            raise RuntimeError("bitchat adapter startup is already in progress")
         if self._transport is not None:
-            raise RuntimeError(
-                "bitchat adapter still holds a backend transport from an "
-                "earlier start; call stop() before starting again"
-            )
+            if self._transport.owns_backend:
+                raise RuntimeError("bitchat adapter still holds a backend transport")
+            self._transport = None
 
         self._last_health = None
         self._health_lifecycle_epoch += 1
         self._reset_inbound_counters()
         self.ctx = ctx
         self._starting = True
-
         epoch = self._callback_admission_epoch
         health_epoch = self._health_lifecycle_epoch
         transport: BitchatSubprocessTransport | None = None
         try:
+            self._mark_started(ctx)
             transport = BitchatSubprocessTransport(
                 command=self._config.effective_backend_command(),
                 logger=ctx.logger,
@@ -331,15 +332,16 @@ class BitchatAdapter(AdapterContract):
             await transport.start(self._config.startup_timeout_seconds)
         except (asyncio.CancelledError, Exception):
             if self._stop_task is None and self._transport is transport:
-                self._transport = None
+                if transport is None or not transport.owns_backend:
+                    self._transport = None
                 self.ctx = None
+                self._start_time = None
                 self._starting = False
             raise
 
         if epoch != self._callback_admission_epoch or self._stop_task is not None:
             raise asyncio.CancelledError("bitchat startup was stopped or superseded")
 
-        self._mark_started(ctx)
         self._started = True
         self._starting = False
         self._report_native_health(health_epoch)
@@ -377,23 +379,28 @@ class BitchatAdapter(AdapterContract):
         try:
             for task in self._background_tasks:
                 task.cancel()
-            if self._transport is not None:
-                await self._transport.stop(
-                    shutdown_timeout=min(timeout, self._config.shutdown_timeout_seconds)
-                )
-            self._fail_abandoned_deferred_sends()
-            tasks = self._background_tasks | self._feedback_tasks
-            if tasks:
-                _, pending = await asyncio.wait(
-                    tasks, timeout=max(0.0, deadline - loop.time())
-                )
-                if pending and self.ctx is not None:
-                    self.ctx.logger.warning(
-                        "bitchat adapter stop budget expired with %d callbacks pending",
-                        len(pending),
+            try:
+                if self._transport is not None:
+                    await self._transport.stop(
+                        shutdown_timeout=min(
+                            timeout, self._config.shutdown_timeout_seconds
+                        )
                     )
+            finally:
+                self._fail_abandoned_deferred_sends()
+                tasks = self._background_tasks | self._feedback_tasks
+                if tasks:
+                    _, pending = await asyncio.wait(
+                        tasks, timeout=max(0.0, deadline - loop.time())
+                    )
+                    if pending and self.ctx is not None:
+                        self.ctx.logger.warning(
+                            "bitchat adapter stop budget expired with %d callbacks pending",
+                            len(pending),
+                        )
         finally:
-            self._transport = None
+            if self._transport is None or not self._transport.owns_backend:
+                self._transport = None
             self._starting = False
             self._pending_callback_admissions = 0
             self._pending_publications.clear()
@@ -438,6 +445,8 @@ class BitchatAdapter(AdapterContract):
         self._report_native_health(epoch)
 
     def _on_backend_exit(self, health_epoch: int) -> None:
+        if health_epoch != self._health_lifecycle_epoch:
+            return
         self._report_native_health(health_epoch)
         self._fail_abandoned_deferred_sends()
 
@@ -451,7 +460,10 @@ class BitchatAdapter(AdapterContract):
             )
 
     def _on_message(self, event: MessageEvent) -> None:
-        """Process one backend ``message`` frame (synchronous callback).
+        self._schedule_message(event)
+
+    def _schedule_message(self, event: MessageEvent) -> asyncio.Task[None] | None:
+        """Admit and schedule one backend or simulated message.
 
         Gates by provenance, own-echo, and body shape; dedups by the
         backend's stable key; reserves a bounded callback slot; schedules
@@ -460,7 +472,7 @@ class BitchatAdapter(AdapterContract):
         capacity frees.
         """
         if not self._started or self.ctx is None:
-            return
+            return None
 
         self._messages_seen += 1
         classification = self._gate.classify(event)
@@ -473,15 +485,15 @@ class BitchatAdapter(AdapterContract):
                 self._empty_text_ignored += 1
             elif classification.reason == REASON_MALFORMED:
                 self._malformed_key_ignored += 1
-            return
+            return None
         self._messages_relayed += 1
 
         if self._suppress_duplicate(event.key):
-            return
+            return None
 
         if not self._reserve_callback_slot():
             self._refuse_callback_admission()
-            return
+            return None
 
         token = object()
         self._pending_publications[event.key] = token
@@ -517,6 +529,7 @@ class BitchatAdapter(AdapterContract):
         self._background_tasks.add(task)
         self._producer_scheduled_count += 1
         self._report_producer_pressure("scheduled")
+        return task
 
     async def _publish_message(self, event: MessageEvent, token: object) -> None:
         """Decode and publish one relay-classified message.
@@ -958,49 +971,15 @@ class BitchatAdapter(AdapterContract):
     # -- Inbound simulation (tests and smoke) --------------------------------
 
     async def simulate_inbound(self, event: MessageEvent) -> None:
-        """Drive one backend message through the same inbound path.
-
-        Classification, dedup, decode, and publish behave exactly as for
-        a live callback, but the publication is performed inline and
-        awaited so tests observe the event deterministically. The dedup
-        key commits after a successful publish, mirroring the async
-        path's durability rule. Refused post-stop calls keep the family
-        lifecycle rule.
-        """
+        """Await one simulated message through normal bounded ingress."""
         if self.ctx is None:
             raise RuntimeError(
                 f"Adapter {self.adapter_id!r} has not been started; "
                 "call start() before simulate_inbound()."
             )
-        if not self._started:
-            return
-
-        self._messages_seen += 1
-        classification = self._gate.classify(event)
-        if classification.action != "relay":
-            if classification.reason == REASON_GOSSIP:
-                self._messages_gossip_ignored += 1
-            elif classification.reason == REASON_OWN_ECHO:
-                self._own_echoes_suppressed += 1
-            elif classification.reason == REASON_EMPTY_TEXT:
-                self._empty_text_ignored += 1
-            elif classification.reason == REASON_MALFORMED:
-                self._malformed_key_ignored += 1
-            return
-        self._messages_relayed += 1
-
-        if self._suppress_duplicate(event.key):
-            return
-
-        token = object()
-        self._pending_publications[event.key] = token
-        try:
-            canonical = self._codec.decode(event, own_peer_id=self._gate.own_peer_id)
-            await self.publish_inbound(canonical)
-        except (asyncio.CancelledError, Exception):
-            self._release_dedup_key(event.key, token)
-            raise
-        self._finish_publication(event.key, token)
+        task = self._schedule_message(event)
+        if task is not None:
+            await task
 
     # -- Diagnostics --------------------------------------------------------
 

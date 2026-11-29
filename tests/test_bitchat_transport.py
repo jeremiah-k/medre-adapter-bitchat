@@ -353,3 +353,30 @@ async def test_shutdown_reaps_child_with_a_stalled_command_pipe(
     await asyncio.wait_for(transport.stop(shutdown_timeout=0.2), timeout=2)
     assert transport.returncode is not None
     assert not transport.running
+
+
+async def test_stop_budget_keeps_ownership_of_a_late_spawn(fake_backend, monkeypatch):
+    creating, release_spawn = asyncio.Event(), asyncio.Event()
+    spawn = asyncio.create_subprocess_exec
+
+    async def start_after_release(*args, **kwargs):
+        creating.set()
+        await release_spawn.wait()
+        return await spawn(*args, **kwargs)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", start_after_release)
+    transport = BitchatSubprocessTransport(
+        command=fake_backend.argv, logger=_logger, on_message=lambda event: None
+    )
+    startup = asyncio.create_task(transport.start(startup_timeout=0.04))
+    try:
+        async with asyncio.timeout(1):
+            await creating.wait()
+            with pytest.raises(BitchatConnectionError, match="handshake"):
+                await startup
+        assert transport.cleanup_pending
+    finally:
+        release_spawn.set()
+        await transport.stop(shutdown_timeout=2)
+    assert transport.returncode is not None
+    assert not transport.cleanup_pending

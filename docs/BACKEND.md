@@ -43,9 +43,11 @@ Add `--no-advertise` to run in central-only mode. Use
 The v1 newline-delimited JSON contract is documented in the pinned
 checkout at `docs/HEADLESS.md`. The adapter's single wire-contract owner
 is `src/medre/adapters/bitchat/protocol.py`; `transport.py` owns the
-process lifecycle and send correlation. The renderer accounts for both
-UTF-8 body size and JSON escaping. The send-result mapping lives in
-`adapter.py`.
+process lifecycle and owns cleanup even when process creation completes after
+the caller's stop deadline. It waits for command pipe capacity before writing
+a send and uses Witchat's result frames as admission and handoff evidence.
+The renderer accounts for both UTF-8 body size and JSON escaping. The
+send-result mapping lives in `adapter.py`:
 
 | Backend fact                                                        | Adapter behavior                                                                        |
 | ------------------------------------------------------------------- | --------------------------------------------------------------------------------------- |

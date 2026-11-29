@@ -641,3 +641,39 @@ async def test_in_memory_fake_obeys_target_and_before_send_contract():
     assert not adapter.delivered_payloads
     await adapter.deliver(make_render("accepted"))
     assert len(adapter.delivered_payloads) == 1
+
+
+async def test_startup_preserves_a_message_in_the_handshake_burst(
+    make_adapter_context, inbound_collector
+):
+    import sys
+
+    child = """
+import hashlib, json, sys, time
+peer = 'bb' * 8
+ts = time.time_ns() // 1_000_000
+text = 'message in the handshake burst'
+key = f'bitchat.pub.v1:{peer}:{ts}:{hashlib.sha256(text.encode()).hexdigest()}'
+frames = [
+    dict(v=1, type='hello', protocol=1, node=dict(peer_id='aa' * 8)),
+    dict(v=1, type='radio_state', ready=True, links=2, neighbors=3),
+    dict(v=1, type='message', key=key, peer_id=peer, timestamp_ms=ts,
+         text=text, provenance='live'),
+]
+print(*map(json.dumps, frames), sep='\\n', flush=True)
+sys.stdin.readline()
+print(json.dumps(dict(v=1, type='goodbye', reason='requested', radio_released=True)))
+"""
+    config = BitchatConfig(
+        adapter_id="b1",
+        connection_type="subprocess",
+        backend_command=[sys.executable, "-c", child],
+    )
+    adapter = BitchatAdapter(config)
+    try:
+        await adapter.start(make_adapter_context("b1"))
+        assert await wait_until(lambda: len(inbound_collector.events) == 1)
+        assert adapter.diagnostics()["radio_links"] == 2
+        assert adapter.diagnostics()["radio_neighbors"] == 3
+    finally:
+        await adapter.stop()

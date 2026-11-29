@@ -125,6 +125,8 @@ class BitchatSubprocessTransport:
         self._reader_ended = False
 
         self._hello_event = asyncio.Event()
+        self._message_dispatch = asyncio.Event()
+        self._messages_enabled = False
         self._radio_state_event = asyncio.Event()
         self._goodbye_event = asyncio.Event()
 
@@ -208,6 +210,8 @@ class BitchatSubprocessTransport:
                 ):
                     raise BitchatConnectionError("backend exited during startup")
         except TimeoutError as exc:
+                self._messages_enabled = True
+                self._message_dispatch.set()
             await self.stop(shutdown_timeout=startup_timeout)
             raise BitchatConnectionError(
                 f"backend handshake not observed within {startup_timeout}s"
@@ -227,14 +231,14 @@ class BitchatSubprocessTransport:
             )
         except FileNotFoundError as exc:
             raise BitchatConnectionError(
-                f"configured Witchat backend not found at {self._command[0]!r}; "
+                "configured Witchat backend not found; "
                 "build the pinned revision (see docs/BACKEND.md) or point "
                 "backend_command at an existing binary",
                 transient=False,
             ) from exc
         except (PermissionError, OSError) as exc:
             raise BitchatConnectionError(
-                f"cannot spawn backend {self._command[0]!r}: {exc}",
+                f"cannot spawn Witchat backend ({type(exc).__name__})",
                 transient=not isinstance(exc, PermissionError),
             ) from exc
 
@@ -248,12 +252,38 @@ class BitchatSubprocessTransport:
     async def stop(self, shutdown_timeout: float) -> None:
         """Own one shutdown and keep draining stdout until the child exits."""
         if self._stop_task is None and self._spawn_task is not None:
+        self._message_dispatch.set()
             self._stop_task = asyncio.create_task(
                 self._stop_process(self._spawn_task, max(0.0, shutdown_timeout)),
                 name="bitchat-backend-stop",
             )
-        if self._stop_task is not None:
-            await asyncio.shield(self._stop_task)
+            self._stop_task.add_done_callback(self._observe_cleanup)
+        task = self._stop_task
+        if task is None:
+            return
+        done, _ = await asyncio.wait({task}, timeout=max(0.0, shutdown_timeout))
+        if done:
+            task.result()
+        else:
+            self._logger.warning(
+                "bitchat backend cleanup continues after the stop budget"
+            )
+
+    def _observe_cleanup(self, task: asyncio.Task[None]) -> None:
+        if not task.cancelled() and task.exception() is not None:
+            self._logger.warning("bitchat backend process cleanup failed")
+
+    @property
+    def cleanup_pending(self) -> bool:
+        """Whether shutdown still owns an unfinished process cleanup."""
+        return self._stop_task is not None and not self._stop_task.done()
+
+    @property
+    def owns_backend(self) -> bool:
+        """Whether an unfinished cleanup or a live child excludes replacement."""
+        return self.cleanup_pending or (
+            self._process is not None and self._process.returncode is None
+        )
 
     async def _stop_process(self, spawn: asyncio.Task[None], timeout: float) -> None:
         loop = asyncio.get_running_loop()
@@ -296,6 +326,9 @@ class BitchatSubprocessTransport:
                             "bitchat backend did not reap within the stop budget"
                         )
 
+                        # A child created after the public deadline still
+                        # belongs to this cleanup task until it is reaped.
+                        await process.wait()
         if self._reader_task is not None:
             try:
                 async with asyncio.timeout_at(deadline):
@@ -465,6 +498,18 @@ class BitchatSubprocessTransport:
         finally:
             self._reader_ended = True
             self._goodbye_event.set()
+                if isinstance(frame, MessageEvent):
+                    if (
+                        not self._hello_event.is_set()
+                        or not self._radio_state_event.is_set()
+                    ):
+                        self._record_protocol_error(
+                            "message preceded backend handshake"
+                        )
+                        continue
+                    await self._message_dispatch.wait()
+                    if not self._messages_enabled:
+                        continue
             self._hello_event.set()
             self._radio_state_event.set()
             self._fail_pending_sends()
