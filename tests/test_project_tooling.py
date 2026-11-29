@@ -54,11 +54,10 @@ def test_renovate_extracts_every_annotated_tool_pin():
 
 
 def test_workflow_carries_the_family_ci_contract():
-    """The seed workflow keeps the fleet's pinned-actions CI contract.
+    """The workflow keeps the fleet's pinned-actions CI contract.
 
-    The adapter test matrix arrives with the adapter package itself; until
-    then this guard holds the workflow to the family filename and the
-    supply-chain requirements every family workflow already enforces.
+    The test matrix installs the package against released core on each
+    supported Python minor.
     """
     workflow = yaml.safe_load((ROOT / ".github/workflows/test.yml").read_text())
     assert workflow["permissions"] == {"contents": "read"}

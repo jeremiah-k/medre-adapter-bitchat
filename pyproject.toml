@@ -1,12 +1,12 @@
 [project]
 name = "medre-adapter-bitchat"
-version = "0.1.0"
+version = "0.3.0"
 readme = "README.md"
 description = "bitchat public-mesh transport adapter for MEDRE"
 requires-python = ">=3.11"
 classifiers = ["Typing :: Typed"]
 license = "MIT"
-dependencies = ["medre>=0.2.0,<0.3.0"]
+dependencies = ["medre>=0.3.0,<0.4.0"]
 
 [project.entry-points."medre.adapters"]
 bitchat = "medre.adapters.bitchat.plugin:adapter_spec"
