@@ -23,8 +23,8 @@ from medre.core.events.metadata import EventMetadata, NativeMetadata
 
 from medre.adapters.bitchat.errors import BitchatCodecError
 from medre.adapters.bitchat.event_shape import build_bitchat_native_metadata
-from medre.adapters.bitchat.identity import parse_message_key
-from medre.adapters.bitchat.protocol import MessageEvent
+from medre.adapters.bitchat.identity import message_key_matches
+from medre.adapters.bitchat.protocol import PROVENANCE_LIVE, MessageEvent
 
 
 class BitchatCodec(AdapterCodec):
@@ -89,12 +89,15 @@ class BitchatCodec(AdapterCodec):
                 f"bitchat codec accepts MessageEvent only, got "
                 f"{type(native_event).__name__}"
             )
+        if native_event.provenance != PROVENANCE_LIVE or not native_event.text:
+            raise BitchatCodecError("bitchat codec accepts only live, nonempty text")
         if own_peer_id is not None and native_event.peer_id == own_peer_id:
             raise BitchatCodecError("the node's own echo is never encoded")
-        if parse_message_key(native_event.key) is None:
+        if not message_key_matches(
+            native_event.key, native_event.peer_id, native_event.timestamp_ms
+        ):
             raise BitchatCodecError(
-                f"backend key {native_event.key!r} does not follow the "
-                "stable public-message key shape"
+                "backend key disagrees with its sender or timestamp"
             )
 
         source_native_ref = NativeRef(

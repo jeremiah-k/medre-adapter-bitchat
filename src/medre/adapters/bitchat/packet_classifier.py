@@ -26,7 +26,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from medre.adapters.bitchat.identity import parse_message_key
+from medre.adapters.bitchat.identity import message_key_matches
 from medre.adapters.bitchat.protocol import PROVENANCE_GOSSIP, MessageEvent
 
 __all__ = [
@@ -96,6 +96,6 @@ class BitchatMessageGate:
             return ClassificationResult(action="ignore", reason=REASON_GOSSIP)
         if not event.text:
             return ClassificationResult(action="ignore", reason=REASON_EMPTY_TEXT)
-        if parse_message_key(event.key) is None:
+        if not message_key_matches(event.key, event.peer_id, event.timestamp_ms):
             return ClassificationResult(action="ignore", reason=REASON_MALFORMED)
         return ClassificationResult(action="relay", reason=REASON_RELAY)

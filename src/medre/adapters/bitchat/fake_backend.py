@@ -143,9 +143,9 @@ class FakeBackend:
                 "reason": reason,
                 "advertising": True if advertising is None else advertising,
                 "advertising_error": None,
-                "links": ["fake-link-1"] if ready else [],
+                "links": int(ready),
                 "link_ids": ["fake-link-1"] if ready else [],
-                "neighbors": [],
+                "neighbors": 0,
                 "stats": {
                     "frames_in": 0,
                     "messages_in": 0,
@@ -192,18 +192,18 @@ class FakeBackend:
     # -- Frame handling -----------------------------------------------------
 
     def handle_line(self, line: str) -> None:
-        if len(line.encode("utf-8", "replace")) + 1 > MAX_STDIN_LINE_BYTES:
+        if len(line.encode("utf-8", "replace")) > MAX_STDIN_LINE_BYTES:
             self.emit_error("line_too_large")
             return
         try:
             raw = json.loads(line)
-        except (json.JSONDecodeError, ValueError):
+        except (ValueError, RecursionError):
             self.emit_error("malformed_json")
             return
         if not isinstance(raw, dict):
             self.emit_error("not_an_object")
             return
-        if raw.get("v") != PROTOCOL_VERSION:
+        if type(raw.get("v")) is not int or raw["v"] != PROTOCOL_VERSION:
             self.emit_error("unsupported_version")
             return
         frame_type = raw.get("type")
@@ -259,7 +259,12 @@ class FakeBackend:
                 }
             )
             return
-        if len(text.encode("utf-8")) > PUBLIC_BODY_BYTES:
+        try:
+            body_size = len(text.encode("utf-8"))
+        except UnicodeEncodeError:
+            self.emit_error("invalid_text", request_id=request_id)
+            return
+        if body_size > PUBLIC_BODY_BYTES:
             self.emit(
                 {
                     "type": "send_result",
@@ -297,9 +302,11 @@ class FakeBackend:
         self.emit({"type": "send_result", "request_id": request_id, "state": "queued"})
         if self.send_delay_ms > 0:
             time.sleep(self.send_delay_ms / 1000.0)
-        self.emit_terminal(request_id, text, key)
+        self.emit_terminal(request_id, text, key, timestamp_ms)
 
-    def emit_terminal(self, request_id: str, text: str, key: str) -> None:
+    def emit_terminal(
+        self, request_id: str, text: str, key: str, timestamp_ms: int
+    ) -> None:
         state = self.send_state
         result: dict[str, Any] = {
             "type": "send_result",
@@ -323,7 +330,7 @@ class FakeBackend:
                     "key": key,
                     "peer_id": self.peer_id,
                     "display_name": self.nickname,
-                    "timestamp_ms": int(time.time() * 1000),
+                    "timestamp_ms": timestamp_ms,
                     "text": text,
                     "provenance": "live",
                     "verified": True,
@@ -336,6 +343,11 @@ class FakeBackend:
         text = raw.get("text")
         if not isinstance(text, str):
             self.emit_error("fake_emit_requires_text")
+            return
+        try:
+            text.encode("utf-8")
+        except UnicodeEncodeError:
+            self.emit_error("invalid_text")
             return
         peer_id = raw.get("peer_id")
         if not isinstance(peer_id, str) or not peer_id:

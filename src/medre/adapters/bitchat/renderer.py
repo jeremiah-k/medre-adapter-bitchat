@@ -32,6 +32,7 @@ from medre.core.rendering.renderer import RenderingContext, RenderingResult
 from medre.core.rendering.text_helpers import truncate_text_bytes
 
 from medre.adapters.bitchat.limits import PUBLIC_TEXT_BYTES
+from medre.adapters.bitchat.protocol import fit_send_text
 
 if TYPE_CHECKING:
     from medre.config.adapters.bitchat import BitchatConfig
@@ -150,9 +151,10 @@ class BitchatRenderer:
                 raise ValueError(f"Invalid relay_prefix: {prefix_formatting_error}")
             text = rendered_prefix + text
 
-        truncated_text, was_truncated, original_bytes, rendered_bytes = (
-            truncate_text_bytes(text, max_text_bytes)
-        )
+        body, _, original_bytes, _ = truncate_text_bytes(text, max_text_bytes)
+        truncated_text = fit_send_text(body)
+        was_truncated = truncated_text != text
+        rendered_bytes = len(truncated_text.encode("utf-8"))
 
         content: dict[str, object] = {
             "text": truncated_text,

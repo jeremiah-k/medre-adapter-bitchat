@@ -70,11 +70,8 @@ def project_bitchat_attribution(
 
 
 def _str(value: object) -> str | None:
-    """Coerce *value* to ``str`` or return ``None`` for missing/empty."""
-    if value is None:
-        return None
-    s = str(value)
-    return s if s else None
+    """Project only a nonempty string identifier."""
+    return value if isinstance(value, str) and value else None
 
 
 def _label_str(value: object) -> str | None:

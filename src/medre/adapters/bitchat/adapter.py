@@ -1048,8 +1048,8 @@ class BitchatAdapter(AdapterContract):
             "radio_reason": self._radio_reason(),
         }
         if radio_state is not None:
-            base["radio_links"] = len(radio_state.links)
-            base["radio_neighbors"] = len(radio_state.neighbors)
+            base["radio_links"] = radio_state.links
+            base["radio_neighbors"] = radio_state.neighbors
             base["radio_stats"] = dict(radio_state.stats)
         return base
 

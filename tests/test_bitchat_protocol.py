@@ -63,9 +63,9 @@ class TestRadioState:
                     "reason": "idle",
                     "advertising": True,
                     "advertising_error": None,
-                    "links": ["l1", "l2"],
+                    "links": 2,
                     "link_ids": ["l1"],
-                    "neighbors": ["n1"],
+                    "neighbors": 1,
                     "stats": {"frames_in": 3, "messages_in": 1},
                 }
             )
@@ -73,7 +73,8 @@ class TestRadioState:
         assert isinstance(frame, RadioState)
         assert frame.ready is True
         assert frame.reason == "idle"
-        assert frame.links == ("l1", "l2")
+        assert frame.links == 2
+        assert frame.neighbors == 1
         assert frame.stats == {"frames_in": 3, "messages_in": 1}
 
     def test_radio_state_requires_boolean_ready(self) -> None:
@@ -294,8 +295,8 @@ class TestRefusals:
             {
                 "v": 1,
                 "type": "message",
-                "key": "native-key",
-                "peer_id": "peer",
+                "key": f"bitchat.pub.v1:{'aa' * 8}:1:{'bb' * 32}",
+                "peer_id": "aa" * 8,
                 "timestamp_ms": 1,
                 "text": text,
                 "provenance": "live",
@@ -363,3 +364,45 @@ def test_decoder_recursion_failure_is_protocol_error(monkeypatch) -> None:
     monkeypatch.setattr(protocol.json, "loads", reject_depth)
     with pytest.raises(BitchatProtocolError):
         parse_line('{"v":1,"type":"error"}')
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [("peer_id", "bb" * 8), ("timestamp_ms", 43), ("text", "\ud800")],
+)
+def test_rejects_inconsistent_message_identity_or_invalid_text(field, value):
+    frame = {
+        "v": 1,
+        "type": "message",
+        "key": f"bitchat.pub.v1:{'aa' * 8}:42:{'bb' * 32}",
+        "peer_id": "aa" * 8,
+        "timestamp_ms": 42,
+        "text": "body",
+        "provenance": "live",
+    }
+    frame[field] = value
+    with pytest.raises(BitchatProtocolError):
+        parse_line(json.dumps(frame))
+
+
+def test_render_budget_keeps_longest_prefix_that_fits_escaped_wire():
+    from medre.adapters.bitchat.protocol import fit_send_text, new_send_request_id
+
+    request_id = new_send_request_id()
+    source = "\x01" * 20000
+    fitted = fit_send_text(source)
+    assert source.startswith(fitted)
+    assert len(fitted) < len(source)
+    assert (
+        len(encode_send_public(request_id, fitted).encode("utf-8"))
+        <= MAX_STDIN_LINE_BYTES
+    )
+    with pytest.raises(BitchatProtocolError):
+        encode_send_public(request_id, fitted + source[0])
+
+
+def test_error_does_not_quote_backend_payload():
+    secret = "private message that should not appear in an error"
+    with pytest.raises(BitchatProtocolError) as caught:
+        parse_line(json.dumps({"v": {"untrusted": secret}}))
+    assert secret not in str(caught.value)

@@ -95,3 +95,13 @@ def parse_message_key(key: object) -> KeyComponents | None:
         timestamp_ms=timestamp_ms,
         body_digest=match.group("digest"),
     )
+
+
+def message_key_matches(key: object, peer_id: str, timestamp_ms: int) -> bool:
+    """Check the identity fields duplicated by a backend message frame."""
+    parsed = parse_message_key(key)
+    return (
+        parsed is not None
+        and parsed.sender == peer_id
+        and parsed.timestamp_ms == timestamp_ms
+    )

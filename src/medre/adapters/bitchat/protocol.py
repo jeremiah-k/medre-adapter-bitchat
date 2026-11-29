@@ -39,9 +39,10 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass, field
 from typing import Any
+from uuid import uuid4
 
 from medre.adapters.bitchat.errors import BitchatProtocolError
-from medre.adapters.bitchat.identity import parse_message_key
+from medre.adapters.bitchat.identity import message_key_matches, parse_message_key
 from medre.adapters.bitchat.limits import (
     MAX_STDIN_LINE_BYTES,
     MAX_STDOUT_LINE_BYTES,
@@ -109,7 +110,7 @@ class HelloInfo:
     """First backend line: protocol, node identity, and mode."""
 
     protocol: int
-    app_version: str
+    app_version: str | None
     peer_id: str
     nickname: str | None
     identity_path: str | None
@@ -129,9 +130,9 @@ class RadioState:
     reason: str | None
     advertising: bool | None
     advertising_error: str | None
-    links: tuple[str, ...]
+    links: int
     link_ids: tuple[str, ...]
-    neighbors: tuple[str, ...]
+    neighbors: int
     stats: dict[str, int] = field(default_factory=dict)
 
 
@@ -207,14 +208,7 @@ def encode_send_public(request_id: str, text: str) -> str:
     with an ``error`` event, so refusing locally with the same honesty
     keeps the request off the wire.
     """
-    line = _encode(
-        {
-            "v": PROTOCOL_VERSION,
-            "type": "send_public",
-            "request_id": request_id,
-            "text": text,
-        }
-    )
+    line = _send_public_line(request_id, text)
     try:
         size = len(line.encode("utf-8"))
     except UnicodeEncodeError as exc:
@@ -225,6 +219,49 @@ def encode_send_public(request_id: str, text: str) -> str:
             f"{MAX_STDIN_LINE_BYTES} bytes; refusing before submission"
         )
     return line
+
+
+_SEND_REQUEST_PREFIX = "medre-send-"
+_SEND_REQUEST_ID_TEMPLATE = _SEND_REQUEST_PREFIX + "0" * 32
+
+
+def new_send_request_id() -> str:
+    """Allocate an ASCII request ID with a fixed wire length."""
+    return _SEND_REQUEST_PREFIX + uuid4().hex
+
+
+def _send_public_line(request_id: str, text: str) -> str:
+    return _encode(
+        {
+            "v": PROTOCOL_VERSION,
+            "type": "send_public",
+            "request_id": request_id,
+            "text": text,
+        }
+    )
+
+
+def fit_send_text(text: str) -> str:
+    """Keep the longest text prefix that fits after JSON escaping."""
+
+    def fits(end: int) -> bool:
+        return (
+            len(
+                _send_public_line(_SEND_REQUEST_ID_TEMPLATE, text[:end]).encode("utf-8")
+            )
+            <= MAX_STDIN_LINE_BYTES
+        )
+
+    low, high = 0, len(text)
+    if fits(high):
+        return text
+    while low + 1 < high:
+        middle = (low + high) // 2
+        if fits(middle):
+            low = middle
+        else:
+            high = middle
+    return text[:low]
 
 
 def encode_radio_state_request() -> str:
@@ -256,13 +293,12 @@ def parse_line(line: str) -> ParsedBackendFrame:
     try:
         raw = json.loads(line)
     except (ValueError, RecursionError) as exc:
-        raise BitchatProtocolError(f"malformed JSON from backend: {exc}") from exc
+        raise BitchatProtocolError("malformed JSON from backend") from exc
     if not isinstance(raw, dict):
         raise BitchatProtocolError("backend frame must be a JSON object")
     if type(raw.get("v")) is not int or raw["v"] != PROTOCOL_VERSION:
         raise BitchatProtocolError(
-            f"backend frame has missing or unsupported protocol version "
-            f"{raw.get('v')!r}"
+            "backend frame has missing or unsupported protocol version"
         )
     frame_type = raw.get("type")
     parsers = {
@@ -275,7 +311,7 @@ def parse_line(line: str) -> ParsedBackendFrame:
     }
     parser = parsers.get(frame_type) if isinstance(frame_type, str) else None
     if parser is None:
-        raise BitchatProtocolError(f"unknown backend frame type {frame_type!r}")
+        raise BitchatProtocolError("unknown backend frame type")
     return parser(raw)
 
 
@@ -322,9 +358,9 @@ def _parse_radio_state(raw: dict[str, Any]) -> RadioState:
         reason=_optional_str(raw.get("reason")),
         advertising=_optional_bool(raw.get("advertising")),
         advertising_error=_optional_str(raw.get("advertising_error")),
-        links=_str_list(raw.get("links")),
+        links=_radio_count(raw, "links"),
         link_ids=_str_list(raw.get("link_ids")),
-        neighbors=_str_list(raw.get("neighbors")),
+        neighbors=_radio_count(raw, "neighbors"),
         stats=stats,
     )
 
@@ -341,13 +377,16 @@ def _parse_message(raw: dict[str, Any]) -> MessageEvent:
         raise BitchatProtocolError("message text must be a string")
     provenance = raw.get("provenance")
     if not isinstance(provenance, str) or provenance not in MESSAGE_PROVENANCE_VALUES:
-        raise BitchatProtocolError(
-            f"message provenance must be one of {MESSAGE_PROVENANCE_VALUES}, "
-            f"got {provenance!r}"
-        )
+        raise BitchatProtocolError("message provenance must be live or gossip")
     timestamp_ms = raw.get("timestamp_ms")
     if not isinstance(timestamp_ms, int) or isinstance(timestamp_ms, bool):
         raise BitchatProtocolError("message timestamp_ms must be an integer")
+    if not message_key_matches(key, peer_id, timestamp_ms):
+        raise BitchatProtocolError("message key disagrees with its sender or timestamp")
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise BitchatProtocolError("message text is not valid UTF-8") from exc
     return MessageEvent(
         key=key,
         peer_id=peer_id,
@@ -373,8 +412,7 @@ def _parse_send_result(raw: dict[str, Any]) -> SendResult:
     state = raw.get("state")
     if not isinstance(state, str) or state not in SEND_RESULT_STATES:
         raise BitchatProtocolError(
-            f"send_result state must be one of {sorted(SEND_RESULT_STATES)}, "
-            f"got {state!r}"
+            "send_result state is outside the supported vocabulary"
         )
     key = raw.get("key")
     if key is not None and not isinstance(key, str):
@@ -402,9 +440,7 @@ def _parse_send_result(raw: dict[str, Any]) -> SendResult:
 def _parse_goodbye(raw: dict[str, Any]) -> Goodbye:
     reason = raw.get("reason")
     if not isinstance(reason, str) or reason not in GOODBYE_REASONS:
-        raise BitchatProtocolError(
-            f"goodbye reason must be one of {sorted(GOODBYE_REASONS)}, got {reason!r}"
-        )
+        raise BitchatProtocolError("goodbye reason is outside the supported vocabulary")
     radio_released = raw.get("radio_released")
     if not isinstance(radio_released, bool):
         raise BitchatProtocolError("goodbye radio_released must be a boolean")
@@ -422,8 +458,23 @@ def _parse_error(raw: dict[str, Any]) -> ErrorEvent:
     )
 
 
+def _radio_count(raw: dict[str, Any], field: str) -> int:
+    value = raw.get(field, 0)
+    if not isinstance(value, int) or isinstance(value, bool) or value < 0:
+        raise BitchatProtocolError(
+            f"radio_state {field} must be a non-negative integer"
+        )
+    return value
+
+
 def _optional_str(value: object) -> str | None:
     if isinstance(value, str):
+        try:
+            value.encode("utf-8")
+        except UnicodeEncodeError as exc:
+            raise BitchatProtocolError(
+                "backend string field is not valid UTF-8"
+            ) from exc
         return value
     return None
 

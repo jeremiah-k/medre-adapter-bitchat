@@ -119,7 +119,6 @@ class BitchatSubprocessTransport:
         self._radio_state: RadioState | None = None
         self._goodbye: Goodbye | None = None
         self._pending: dict[str, _PendingSend] = {}
-        self._next_request_id: int = 0
         self._protocol_error_count: int = 0
         self._started: bool = False
         self._stop_task: asyncio.Task[None] | None = None
@@ -340,8 +339,7 @@ class BitchatSubprocessTransport:
         process = self._process
         if process is None or process.stdin is None:
             raise BitchatSendError("backend stdin is unavailable", transient=True)
-        self._next_request_id += 1
-        request_id = f"medre-send-{self._next_request_id}"
+        request_id = protocol.new_send_request_id()
         try:
             line = protocol.encode_send_public(request_id, text)
         except BitchatProtocolError as exc:

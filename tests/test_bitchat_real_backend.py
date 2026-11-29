@@ -143,7 +143,7 @@ async def test_real_backend_send_when_radio_ready(radio_idle_transport):
     result = await asyncio.wait_for(
         transport.wait_send(request_id, timeout=15.0), timeout=20.0
     )
-    assert result.state in ("sent_local", "no_link", "no_radio", "uncertain")
+    assert result.state in ("sent_local", "no_link", "no_radio", "partial", "uncertain")
     if result.state == "sent_local":
         assert result.key is not None
         assert result.key.startswith("bitchat.pub.v1:")

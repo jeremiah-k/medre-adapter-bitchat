@@ -43,12 +43,14 @@ Add `--no-advertise` to run in central-only mode. Use
 The v1 newline-delimited JSON contract is documented in the pinned
 checkout at `docs/HEADLESS.md`. The adapter's single wire-contract owner
 is `src/medre/adapters/bitchat/protocol.py`; `transport.py` owns the
-process lifecycle (spawn, bounded I/O, shutdown with `radio_released`
-awaited), and the send-result mapping lives in `adapter.py`:
+process lifecycle and send correlation. The renderer accounts for both
+UTF-8 body size and JSON escaping. The send-result mapping lives in
+`adapter.py`.
 
 | Backend fact                                                        | Adapter behavior                                                                        |
 | ------------------------------------------------------------------- | --------------------------------------------------------------------------------------- |
 | `radio_state` `ready`                                               | adapter readiness: `healthy` when ready, `degraded` with the backend `reason` when not  |
+| `radio_state` `links` / `neighbors`                                 | non-negative counts, alongside the separate `link_ids` list                             |
 | `message` `provenance=live`                                         | published inbound with the stable key as native ref                                     |
 | `message` `provenance=gossip`                                       | not forwarded by default                                                                |
 | `message` sender == own `hello` peer id                             | own echo, suppressed                                                                    |
@@ -57,3 +59,6 @@ awaited), and the send-result mapping lives in `adapter.py`:
 | `send_result` `too_large`/`invalid`                                 | permanent payload refusal                                                               |
 | `send_result` `queued` only at the deliver budget                   | deferred contract with attempt provenance, terminal fact via `report_delivery_feedback` |
 | `goodbye` `radio_released`                                          | positive evidence of clean radio release                                                |
+
+The message key's sender and timestamp must agree with the corresponding
+message fields before the adapter uses the key for attribution or deduplication.
