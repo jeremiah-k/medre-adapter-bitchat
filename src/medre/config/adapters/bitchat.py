@@ -177,7 +177,7 @@ class BitchatConfig:
             raise BitchatConfigError(
                 f"channel must be a str, got {type(self.channel).__name__}"
             )
-        if not self.channel:
+        if not self.channel.strip():
             raise BitchatConfigError("channel must be non-empty")
 
         if isinstance(self.max_text_bytes, bool):

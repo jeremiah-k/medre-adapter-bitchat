@@ -27,7 +27,7 @@ def adapter_spec() -> AdapterSpec:
         ),
         registration.NativeSetupField(
             "backend_command",
-            "Backend argv as JSON list (blank uses the documented Witchat location)",
+            "Witchat argv as a JSON list, with the binary path and --headless-mesh",
             required=False,
             active_when=("connection_type", "subprocess"),
         ),

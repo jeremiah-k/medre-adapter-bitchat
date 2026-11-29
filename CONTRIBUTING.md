@@ -29,29 +29,25 @@ editing. Local `.zcode/`, `.core/`, reports and caches stay out of Git.
 
 Every default test is SDK-free: the real adapter runs against the
 bundled deterministic fake backend subprocess, no Bluetooth and no
-hardware. Use a MEDRE source checkout and its locked uv development
-environment:
+hardware. Use an isolated environment with the released MEDRE version selected
+by the adapter's dependency range:
 
 ```bash
-uv sync --project ../medre --locked --extra dev
-uv run --project ../medre --no-sync medre dev sync --project ../medre \
-    --no-sdk --sources .core/dev-sources.yaml --editable bitchat=. bitchat
-uv run --project ../medre --no-sync medre dev test --project ../medre \
-    --editable bitchat=. bitchat -- -q
+python -m venv .venv
+. .venv/bin/activate
+python -m pip install -e '.[test]'
+python -m pytest -q
 ```
 
-The local source catalog (`.core/dev-sources.yaml`, gitignored) exists
-because the core checkout's CI compatibility snapshot predates this
-adapter; it is a disposable dev input, not a dependency authority.
-Adjust `../medre` to the core checkout location.
+To test an in-development Core checkout, install it editable into this same
+environment with `python -m pip install -e ../medre`.
 
 The `bitchat_real` marker tier spawns the pinned real binary with a
 radio-idle check first; it skips cleanly when the binary is absent or
 the controller is busy and is never required for green:
 
 ```bash
-uv run --project ../medre --no-sync medre dev test --project ../medre \
-    --editable bitchat=. bitchat -- -m bitchat_real -v
+BITCHAT_BACKEND_BIN=/absolute/path/to/witchat python -m pytest -m bitchat_real -v
 ```
 
 Select service, soak and hardware tiers explicitly; a local default run

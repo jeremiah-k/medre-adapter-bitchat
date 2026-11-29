@@ -47,7 +47,9 @@ qualification.
 
 ## Testing without hardware
 
-The default suite covers adapter behavior, configuration, and routing.
+The default suite covers the adapter, configuration, and MEDRE routes with a
+deterministic subprocess backend. The real-backend test tier checks the
+separately built Witchat binary.
 Subprocess tests use a bundled deterministic fake backend (`medre.adapters.bitchat.fake_backend`)
 that speaks the same v1 contract with no Bluetooth and no hardware.
 Supplementary tests that spawn the real pinned binary live behind the
