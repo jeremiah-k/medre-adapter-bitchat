@@ -295,7 +295,7 @@ async def test_bitchat_to_other_context_route_proof(make_adapter_context, tmp_pa
                 "hello from the mesh", REMOTE_PEER_ID, 1700000000000, "ab" * 32
             )
         )
-        await wait_until(lambda: len(sink.delivered) == 1, timeout=5.0)
+        assert await wait_until(lambda: len(sink.delivered) == 1, timeout=5.0)
         delivered = sink.delivered[0]
         # The sink is not a bitchat target, so the shared text renderer
         # renders the cross-context payload; the proof is that the mesh
@@ -324,12 +324,11 @@ async def test_native_repeat_does_not_create_second_outbound_route(
         await adapter.simulate_inbound(repeat)
         await adapter.simulate_inbound(repeat)
         await adapter.simulate_inbound(repeat)
-        await wait_until(lambda: len(sink.delivered) == 1, timeout=5.0)
+        assert await wait_until(lambda: len(sink.delivered) == 1, timeout=5.0)
         assert len(sink.delivered) == 1
         assert adapter.diagnostics()["dedup_suppressed"] == 2
         # No delayed second delivery appears after the first settles.
-        await wait_until(lambda: False, timeout=0.2)
-        assert len(sink.delivered) == 1
+        assert not await wait_until(lambda: len(sink.delivered) > 1, timeout=0.2)
     finally:
         await wiring.teardown()
 
@@ -357,7 +356,7 @@ async def test_own_echo_never_becomes_outbound_delivery(make_adapter_context, tm
         await adapter.simulate_inbound(
             _mesh_message("genuine traffic", REMOTE_PEER_ID, 1700000000001, "12" * 32)
         )
-        await wait_until(lambda: len(sink.delivered) == 1, timeout=5.0)
+        assert await wait_until(lambda: len(sink.delivered) == 1, timeout=5.0)
         assert sink.delivered[0].payload["text"] == "genuine traffic"
     finally:
         await wiring.teardown()

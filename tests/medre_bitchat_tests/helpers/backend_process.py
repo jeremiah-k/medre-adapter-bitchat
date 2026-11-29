@@ -18,8 +18,9 @@ import asyncio
 import hashlib
 import json
 import sys
-import time
 from typing import Any
+
+from medre.adapters.bitchat.limits import MAX_STDOUT_LINE_BYTES
 
 FAKE_BACKEND_MODULE = "medre.adapters.bitchat.fake_backend"
 
@@ -97,6 +98,7 @@ class FakeBackendProcess:
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.DEVNULL,
+            limit=MAX_STDOUT_LINE_BYTES,
         )
         return cls(process, argv)
 
@@ -120,16 +122,14 @@ class FakeBackendProcess:
 
     async def wait_for(self, frame_type: str, timeout: float = 5.0) -> dict[str, Any]:
         """Read frames until one of *frame_type* arrives (bounded)."""
-        deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline:
-            if self.process.returncode is not None:
-                raise AssertionError(
-                    f"fake backend exited early with {self.process.returncode}"
-                )
-            line = await self.readline()
-            if line is not None and line.get("type") == frame_type:
-                return line
-        raise TimeoutError(f"no {frame_type} frame within {timeout}s")
+        try:
+            async with asyncio.timeout(timeout):
+                while (line := await self.readline()) is not None:
+                    if line.get("type") == frame_type:
+                        return line
+        except TimeoutError as exc:
+            raise TimeoutError(f"no {frame_type} frame within {timeout}s") from exc
+        raise AssertionError(f"fake backend exited before {frame_type}")
 
     # -- Convenience controls -------------------------------------------------
 
@@ -139,32 +139,32 @@ class FakeBackendProcess:
 
     async def shutdown(self) -> int | None:
         """Send the contract ``shutdown`` command, drain output, wait exit."""
-        if self.process.returncode is None:
-            try:
-                await self.send({"v": 1, "type": "shutdown"})
-            except (BrokenPipeError, ConnectionResetError, OSError):
-                pass
+        drain = asyncio.create_task(self._drain_to_eof())
         try:
-            await asyncio.wait_for(self.process.wait(), timeout=5)
-        except asyncio.TimeoutError:
-            self.process.kill()
-            await self.process.wait()
-        await self.drain_remaining()
+            if self.process.returncode is None:
+                try:
+                    async with asyncio.timeout(5):
+                        await self.send({"v": 1, "type": "shutdown"})
+                        await self.process.wait()
+                except OSError:
+                    await asyncio.wait_for(self.process.wait(), timeout=1)
+        except TimeoutError:
+            if self.process.returncode is None:
+                self.process.kill()
+            await asyncio.wait_for(self.process.wait(), timeout=1)
+        finally:
+            async with asyncio.timeout(1):
+                await drain
         return self.process.returncode
 
+    async def _drain_to_eof(self) -> None:
+        while await self.readline() is not None:
+            pass
+
     async def drain_remaining(self) -> None:
-        """Read whatever frames remain until EOF after the child exits."""
-        assert self.process.stdout is not None
-        while True:
-            try:
-                raw = await asyncio.wait_for(
-                    self.process.stdout.readline(), timeout=0.2
-                )
-            except asyncio.TimeoutError:
-                break
-            if not raw:
-                break
-            self.lines.append(json.loads(raw.decode("utf-8")))
+        """Read whatever complete frames remain after the child exits."""
+        async with asyncio.timeout(1):
+            await self._drain_to_eof()
 
     async def aclose(self) -> None:
         """Async teardown: shutdown through the contract, then force."""

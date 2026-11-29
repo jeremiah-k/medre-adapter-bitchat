@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import time
 from collections.abc import Callable
 from typing import Any
 
@@ -19,14 +18,19 @@ async def wait_until(
     interval: float = 0.05,
 ) -> bool:
     """Poll *condition* until it returns truthy or *timeout* expires."""
-    deadline = time.monotonic() + timeout
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
     while True:
         result = condition()
         if asyncio.iscoroutine(result):
-            result = await result
+            try:
+                async with asyncio.timeout_at(deadline):
+                    result = await result
+            except TimeoutError:
+                return False
         if result:
             return True
-        remaining = deadline - time.monotonic()
+        remaining = deadline - loop.time()
         if remaining <= 0:
             return False
         await asyncio.sleep(min(interval, remaining))

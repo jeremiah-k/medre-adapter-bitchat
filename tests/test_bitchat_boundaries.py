@@ -32,6 +32,7 @@ def _module_imports(module):
             found.extend(alias.name for alias in node.names)
         elif isinstance(node, ast.ImportFrom) and node.module:
             found.append(node.module)
+            found.extend(f"{node.module}.{alias.name}" for alias in node.names)
     return found
 
 
