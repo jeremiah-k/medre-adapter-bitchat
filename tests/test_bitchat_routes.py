@@ -21,8 +21,8 @@ adapters (no cross-adapter imports).
 
 from __future__ import annotations
 
-import tempfile
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 
 from medre.core.contracts.adapter import (
@@ -158,7 +158,6 @@ class RouteWiring:
         self.storage: SQLiteStorage | None = None
         self.runner: PipelineRunner | None = None
         self.bitchat: BitchatAdapter | None = None
-        self._db_path: str | None = None
 
     def register_bitchat_renderer(self, adapter_id: str) -> None:
         configs = {
@@ -195,12 +194,9 @@ class RouteWiring:
         )
 
     async def start(
-        self, routes: list[Route], make_context: Any
+        self, routes: list[Route], make_context: Any, db_path: Path
     ) -> tuple[BitchatAdapter, InMemorySourceAdapter, InMemorySinkAdapter]:
-        handle = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
-        self._db_path = handle.name
-        handle.close()
-        self.storage = SQLiteStorage(db_path=self._db_path)
+        self.storage = SQLiteStorage(db_path=str(db_path))
         await self.storage.initialize()
         # The real bitchat adapter runs with a context whose
         # publish_inbound is the pipeline's ingress handler.
@@ -258,7 +254,7 @@ def _mesh_message(text: str, peer_id: str, ts: int, digest: str) -> MessageEvent
     )
 
 
-async def test_source_to_bitchat_route_proof(make_adapter_context):
+async def test_source_to_bitchat_route_proof(make_adapter_context, tmp_path):
     """source → bitchat: one configured route completes a local BLE
     handoff against the fake backend."""
     source = InMemorySourceAdapter(SOURCE_ADAPTER_ID)
@@ -267,7 +263,7 @@ async def test_source_to_bitchat_route_proof(make_adapter_context):
     wiring.register_bitchat_renderer(BITCHAT_NODE_ID)
     try:
         adapter, _, _ = await wiring.start(
-            [wiring.route_to_bitchat()], make_adapter_context
+            [wiring.route_to_bitchat()], make_adapter_context, tmp_path / "routes.db"
         )
         await source.publish(source.make_body_event("hello from the source context"))
         await wait_until(
@@ -283,7 +279,7 @@ async def test_source_to_bitchat_route_proof(make_adapter_context):
         await wiring.teardown()
 
 
-async def test_bitchat_to_other_context_route_proof(make_adapter_context):
+async def test_bitchat_to_other_context_route_proof(make_adapter_context, tmp_path):
     """bitchat → other context: one live message crosses one configured
     route and reaches the other adapter's context."""
     source = InMemorySourceAdapter(SOURCE_ADAPTER_ID)
@@ -292,7 +288,7 @@ async def test_bitchat_to_other_context_route_proof(make_adapter_context):
     wiring.register_bitchat_renderer(BITCHAT_NODE_ID)
     try:
         adapter, _, _ = await wiring.start(
-            [wiring.route_to_sink()], make_adapter_context
+            [wiring.route_to_sink()], make_adapter_context, tmp_path / "routes.db"
         )
         await adapter.simulate_inbound(
             _mesh_message(
@@ -312,7 +308,7 @@ async def test_bitchat_to_other_context_route_proof(make_adapter_context):
 
 
 async def test_native_repeat_does_not_create_second_outbound_route(
-    make_adapter_context,
+    make_adapter_context, tmp_path
 ):
     """The dedup proof: one native repeat of the same stable key produces
     exactly one outbound delivery on the cross route."""
@@ -322,7 +318,7 @@ async def test_native_repeat_does_not_create_second_outbound_route(
     wiring.register_bitchat_renderer(BITCHAT_NODE_ID)
     try:
         adapter, _, _ = await wiring.start(
-            [wiring.route_to_sink()], make_adapter_context
+            [wiring.route_to_sink()], make_adapter_context, tmp_path / "routes.db"
         )
         repeat = _mesh_message("repeat me", REMOTE_PEER_ID, 1700000000000, "cd" * 32)
         await adapter.simulate_inbound(repeat)
@@ -338,7 +334,7 @@ async def test_native_repeat_does_not_create_second_outbound_route(
         await wiring.teardown()
 
 
-async def test_own_echo_never_becomes_outbound_delivery(make_adapter_context):
+async def test_own_echo_never_becomes_outbound_delivery(make_adapter_context, tmp_path):
     """The echo-suppression proof: the node's own echoed send never
     triggers an outbound delivery on the route, while genuine remote
     traffic on the same route still delivers."""
@@ -348,7 +344,7 @@ async def test_own_echo_never_becomes_outbound_delivery(make_adapter_context):
     wiring.register_bitchat_renderer(BITCHAT_NODE_ID)
     try:
         adapter, _, _ = await wiring.start(
-            [wiring.route_to_sink()], make_adapter_context
+            [wiring.route_to_sink()], make_adapter_context, tmp_path / "routes.db"
         )
         await adapter.simulate_inbound(
             _mesh_message("my own echo", FAKE_PEER_ID, 1700000000000, "ef" * 32)
@@ -367,7 +363,9 @@ async def test_own_echo_never_becomes_outbound_delivery(make_adapter_context):
         await wiring.teardown()
 
 
-async def test_gossip_history_stays_out_of_live_forwarding(make_adapter_context):
+async def test_gossip_history_stays_out_of_live_forwarding(
+    make_adapter_context, tmp_path
+):
     """Gossip-provenance messages are not forwarded by default."""
     source = InMemorySourceAdapter(SOURCE_ADAPTER_ID)
     sink = InMemorySinkAdapter(SINK_ADAPTER_ID)
@@ -375,7 +373,7 @@ async def test_gossip_history_stays_out_of_live_forwarding(make_adapter_context)
     wiring.register_bitchat_renderer(BITCHAT_NODE_ID)
     try:
         adapter, _, _ = await wiring.start(
-            [wiring.route_to_sink()], make_adapter_context
+            [wiring.route_to_sink()], make_adapter_context, tmp_path / "routes.db"
         )
         gossip = _mesh_message("old gossip", REMOTE_PEER_ID, 1700000000000, "99" * 32)
         gossip = MessageEvent(
