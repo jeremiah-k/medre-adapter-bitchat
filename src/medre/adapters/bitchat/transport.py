@@ -450,9 +450,10 @@ class BitchatSubprocessTransport:
             )
         pending.claimed = True
         try:
-            return await asyncio.wait_for(
-                asyncio.shield(pending.future), timeout=timeout
-            )
+            # asyncio.wait_for on Python 3.11 can swallow caller cancellation
+            # when the shielded future resolves in the same event-loop turn.
+            async with asyncio.timeout(timeout):
+                return await asyncio.shield(pending.future)
         except TimeoutError:
             # A terminal frame may have resolved the future at the deadline.
             if pending.future.done():
