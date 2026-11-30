@@ -61,7 +61,7 @@ send-result mapping lives in `adapter.py`:
 | `send_result` `partial`/`uncertain`, or a submitted command with no terminal or queue acknowledgment | unconfirmed handoff, inspect the mesh before replay                                     |
 | `send_result` `too_large`/`invalid`                                                                  | permanent payload refusal                                                               |
 | `send_result` `queued` only at the deliver budget                                                    | deferred contract with attempt provenance, terminal fact via `report_delivery_feedback` |
-| `goodbye` `radio_released`                                                                           | local ownership released, with OS link census reported separately                      |
+| `goodbye` `radio_released`                                                                           | local ownership released, with OS link census reported separately                       |
 
 Delivery requires a MEDRE attempt identity and feedback sink before submission.
 `sends_deferred_finalized` counts only feedback with a confirmed MEDRE commit.
