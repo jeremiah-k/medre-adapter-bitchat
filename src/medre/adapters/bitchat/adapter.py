@@ -63,6 +63,7 @@ import logging
 import time as _time
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable
+from functools import partial
 from typing import Any
 
 from medre.core.contracts.adapter import (
@@ -96,6 +97,7 @@ except ImportError:  # pragma: no cover - exercised only against older cores
 from medre.adapters.bitchat.codec import BitchatCodec
 from medre.adapters.bitchat.errors import BitchatSendError
 from medre.adapters.bitchat.event_shape import BITCHAT_NATIVE_SCHEMA_VERSION
+from medre.adapters.bitchat.feedback import TerminalFeedbackJournal
 from medre.adapters.bitchat.limits import PUBLIC_TEXT_BYTES
 from medre.adapters.bitchat.packet_classifier import (
     REASON_EMPTY_TEXT,
@@ -176,6 +178,7 @@ class BitchatAdapter(AdapterContract):
         self._transport: BitchatSubprocessTransport | None = None
         self._stop_task: asyncio.Task[None] | None = None
         self._feedback_tasks: set[asyncio.Future[Any]] = set()
+        self._feedback_journal: TerminalFeedbackJournal | None = None
 
         # Inbound counters (reset on restart).
         self._messages_seen: int = 0
@@ -307,6 +310,10 @@ class BitchatAdapter(AdapterContract):
             )
         if self._started:
             return
+        if self._feedback_tasks:
+            raise RuntimeError(
+                "bitchat adapter still holds terminal feedback callbacks"
+            )
         if self._transport is not None:
             if self._transport.owns_backend:
                 raise RuntimeError("bitchat adapter still holds a backend transport")
@@ -333,6 +340,29 @@ class BitchatAdapter(AdapterContract):
                 on_exited=lambda _: self._on_backend_exit(health_epoch),
             )
             self._transport = transport
+            sink = ctx.report_delivery_feedback
+            if (
+                ctx.load_checkpoint is not None
+                and ctx.commit_checkpoint is not None
+                and sink is not None
+            ):
+                journal = TerminalFeedbackJournal(
+                    ctx, partial(self._report_terminal_feedback, sink)
+                )
+                self._feedback_journal = journal
+                async with asyncio.timeout(self._config.startup_timeout_seconds):
+                    await journal.load()
+                try:
+                    async with asyncio.timeout(1.0):
+                        await journal.flush()
+                except TimeoutError:
+                    ctx.logger.warning(
+                        "Bitchat terminal feedback recovery continues in the background"
+                    )
+                if epoch != self._callback_admission_epoch:
+                    raise asyncio.CancelledError(
+                        "bitchat startup was stopped or superseded"
+                    )
             await transport.start(self._config.startup_timeout_seconds)
         except (asyncio.CancelledError, Exception):
             if self._stop_task is None and self._transport is transport:
@@ -340,6 +370,9 @@ class BitchatAdapter(AdapterContract):
                     self._transport = None
                 self.ctx = None
                 self._start_time = None
+                if self._feedback_journal is not None:
+                    await self._feedback_journal.close()
+                    self._feedback_journal = None
                 self._starting = False
             raise
 
@@ -403,6 +436,9 @@ class BitchatAdapter(AdapterContract):
                             len(pending),
                         )
         finally:
+            if self._feedback_journal is not None:
+                await self._feedback_journal.close()
+                self._feedback_journal = None
             if self._transport is None or not self._transport.owns_backend:
                 self._transport = None
             self._starting = False
@@ -748,6 +784,33 @@ class BitchatAdapter(AdapterContract):
                 "core-bound bitchat channel differs from durable target"
             )
 
+        journal = self._feedback_journal
+        reservation = journal.reserve(provenance) if journal is not None else None
+        if journal is not None and reservation is None:
+            raise AdapterSendError(
+                "bitchat is retaining unresolved terminal send evidence", transient=True
+            )
+        defer = False
+        try:
+            handoff = await self._send_public(
+                transport, result, text, channel, provenance, feedback_sink, journal
+            )
+            defer = handoff.disposition == "deferred"
+            return handoff
+        finally:
+            if journal is not None and reservation is not None and not defer:
+                journal.release(provenance, reservation)
+
+    async def _send_public(
+        self,
+        transport: BitchatSubprocessTransport,
+        result: RenderingResult,
+        text: str,
+        channel: str,
+        provenance: DeliveryAttemptProvenance,
+        feedback_sink: Callable[[DeliveryFeedback], Awaitable[str | None]],
+        journal: TerminalFeedbackJournal | None,
+    ) -> AdapterHandoffResult:
         if result.before_native_send is not None:
             await result.before_native_send()
 
@@ -794,9 +857,10 @@ class BitchatAdapter(AdapterContract):
                         "inspect before replay"
                     ),
                 )
+            task = self._schedule_feedback(feedback_sink, feedback, journal)
             try:
                 async with asyncio.timeout(1.0):
-                    await self._report_terminal_feedback(feedback_sink, feedback)
+                    await asyncio.shield(task)
             except TimeoutError:
                 _logger.warning("cancelled send finalization exceeded its deadline")
             raise
@@ -915,6 +979,7 @@ class BitchatAdapter(AdapterContract):
         )
         if sink is None:
             return
+        feedback: DeferredHandoffCompleted | DeferredHandoffFailed
         if send_result.state == "sent_local":
             self._sends_completed_local += 1
             handoff = AdapterHandoffResult(
@@ -948,22 +1013,28 @@ class BitchatAdapter(AdapterContract):
                 ),
                 error=f"send_result {send_result.state}",
             )
-        self._schedule_feedback(sink, feedback)
+        self._schedule_feedback(sink, feedback, self._feedback_journal)
 
     def _schedule_feedback(
         self,
         sink: Callable[[DeliveryFeedback], Awaitable[str | None]],
         feedback: DeferredHandoffCompleted | DeferredHandoffFailed,
-    ) -> None:
-        task = asyncio.create_task(self._report_terminal_feedback(sink, feedback))
+        journal: TerminalFeedbackJournal | None,
+    ) -> asyncio.Future[Any]:
+        if journal is None:
+            task = asyncio.create_task(self._report_terminal_feedback(sink, feedback))
+        else:
+            journal.stage(feedback)
+            task = asyncio.create_task(journal.flush(feedback))
         self._feedback_tasks.add(task)
         task.add_done_callback(self._feedback_tasks.discard)
+        return task
 
     async def _report_terminal_feedback(
         self,
         sink: Callable[[DeliveryFeedback], Awaitable[str | None]],
         feedback: DeferredHandoffCompleted | DeferredHandoffFailed,
-    ) -> None:
+    ) -> str | None:
         try:
             result = await sink(feedback)
         except asyncio.CancelledError:
@@ -975,13 +1046,14 @@ class BitchatAdapter(AdapterContract):
                 type(exc).__name__,
             )
             self._deferred_feedback_unconfirmed += 1
-            return
+            return "unconfirmed"
         if result == "committed":
             self._deferred_finalized += 1
         elif result == "rejected":
             self._deferred_feedback_rejected += 1
         else:
             self._deferred_feedback_unconfirmed += 1
+        return result
 
     def _fail_abandoned_deferred_sends(self) -> None:
         """Finalize deferred work whose backend can no longer report a result."""
@@ -1001,6 +1073,7 @@ class BitchatAdapter(AdapterContract):
                         outcome="abandoned",
                         error="backend ended with the send still in flight",
                     ),
+                    self._feedback_journal,
                 )
 
     # -- Inbound simulation (tests and smoke) --------------------------------

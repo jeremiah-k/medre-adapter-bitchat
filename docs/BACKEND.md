@@ -65,8 +65,15 @@ send-result mapping lives in `adapter.py`:
 
 Delivery requires a MEDRE attempt identity and feedback sink before submission.
 `sends_deferred_finalized` counts only feedback with a confirmed MEDRE commit.
-Guarded rejections and unconfirmed writes have separate counters. A legacy
-sink's empty response is unconfirmed. Feedback never triggers another BLE send.
+Guarded rejections and unconfirmed writes have separate counters. When MEDRE
+provides checkpoint storage, the adapter persists deferred and cancelled sends'
+terminal evidence before reporting it. It retries explicitly unconfirmed
+feedback during operation and after restart. The journal holds up to 64 sends
+or retained outcomes. At capacity, the adapter refuses further submissions
+until space is available. A pending outcome for the same outbox item also
+blocks another native submission. A legacy MEDRE sink can return without an
+acknowledgement. The adapter preserves that callback contract without counting
+the result as a confirmed commit. Feedback never triggers a BLE send.
 
 Bitchat Android 2.2.0 applies a default per-sender public message budget of
 1,200 characters that refills at 20 characters per second. Allow the budget to
@@ -81,7 +88,7 @@ message fields before the adapter uses the key for attribution or deduplication.
 After a command is submitted, cancellation is not evidence that nothing was
 transmitted. The adapter preserves an already observed local handoff and
 otherwise attempts to commit exact-attempt terminal uncertainty before
-propagating cancellation. An unconfirmed feedback write is not a guarantee
-against replay. The optional version-1 `os_held_links_known` field describes
+propagating cancellation. A crash before the checkpoint commits can still
+lose that observation. The optional version-1 `os_held_links_known` field describes
 the completeness of the scoped OS observation, separately from local
 `radio_released`; absent values are unknown.

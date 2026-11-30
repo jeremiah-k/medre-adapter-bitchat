@@ -23,6 +23,7 @@ from medre.core.contracts.adapter import (
 )
 from medre.core.events.delivery import DeliveryAttemptProvenance
 from medre.core.rendering.renderer import RenderingResult
+from medre.core.storage.sqlite.storage import SQLiteStorage
 from medre_bitchat_tests.helpers.async_utils import wait_until
 from medre_bitchat_tests.helpers.backend_process import backend_argv
 from medre_bitchat_tests.helpers.running_adapter import running_adapter
@@ -407,6 +408,56 @@ class TestSendMapping:
                 diagnostics["deferred_feedback_rejected"],
                 diagnostics["deferred_feedback_unconfirmed"],
             ) == counts
+
+    async def test_checkpoint_replays_terminal_fact_without_a_second_native_send(
+        self, tmp_path, make_adapter_context, feedback_collector
+    ):
+        storage = SQLiteStorage(db_path=str(tmp_path / "state.sqlite"))
+        await storage.initialize()
+
+        def context(adapter_id):
+            ctx = make_adapter_context(adapter_id)
+
+            async def load(stream):
+                return await storage.get_adapter_checkpoint(adapter_id, stream)
+
+            async def commit(stream, cursor, metadata):
+                await storage.put_adapter_checkpoint(
+                    adapter_id, stream, cursor, metadata_json=metadata
+                )
+
+            ctx.load_checkpoint = load
+            ctx.commit_checkpoint = commit
+            return ctx
+
+        render = make_render("retained local handoff")
+        try:
+            feedback_collector.result = "unconfirmed"
+            async with running_adapter(
+                context,
+                backend={"send_delay_ms": 400},
+                send_result_timeout_seconds=0.2,
+            ) as adapter:
+                handoff = await adapter.deliver(render)
+                assert handoff.disposition == "deferred"
+                await wait_until(lambda: len(feedback_collector.feedback) == 1)
+                (original,) = feedback_collector.feedback
+                assert original.handoff.confirmation_level == "local_transport"
+                with pytest.raises(AdapterSendError, match="unresolved terminal"):
+                    await adapter.deliver(render)
+                assert adapter.diagnostics()["sends_submitted"] == 1
+
+            feedback_collector.result = "committed"
+            async with running_adapter(context) as restarted:
+                assert feedback_collector.feedback == [original, original]
+                assert restarted.diagnostics()["sends_submitted"] == 0
+                assert restarted.diagnostics()["sends_deferred_finalized"] == 1
+
+            async with running_adapter(context) as restarted:
+                assert len(feedback_collector.feedback) == 2
+                assert restarted.diagnostics()["sends_submitted"] == 0
+        finally:
+            await storage.close()
 
     async def test_deferred_budget_expiry_reports_late_failure(
         self, make_adapter_context, feedback_collector
