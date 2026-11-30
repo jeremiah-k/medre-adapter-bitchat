@@ -51,7 +51,7 @@ from medre.adapters.bitchat.protocol import (
     SendResult,
 )
 
-__all__ = ["BitchatSubprocessTransport"]
+__all__ = ["BitchatSubprocessTransport", "SendCancelled"]
 
 
 @dataclass(slots=True)
@@ -63,6 +63,14 @@ class _PendingSend:
     queued: bool = False
     # Submission owns the terminal result until its caller relinquishes it.
     claimed: bool = True
+
+
+class SendCancelled(asyncio.CancelledError):
+    """Cancellation after submission, retaining any observed terminal result."""
+
+    def __init__(self, terminal: SendResult | None) -> None:
+        super().__init__()
+        self.terminal = terminal
 
 
 class BitchatSubprocessTransport:
@@ -340,6 +348,8 @@ class BitchatSubprocessTransport:
         self._started = False
         if self._goodbye is None or not self._goodbye.radio_released:
             self._logger.warning("bitchat backend exit has no confirmed radio release")
+        elif self._goodbye.os_held_links_known is not True:
+            self._logger.debug("bitchat backend OS connection census is incomplete")
 
     def _fail_pending_sends(self) -> None:
         """Fail every unresolved send with an honest connection error."""
@@ -387,8 +397,13 @@ class BitchatSubprocessTransport:
                 self._pending[request_id] = _PendingSend(request_id, future)
                 stdin.write((line + "\n").encode("utf-8"))
             except OSError as exc:
+                submitted = request_id in self._pending
                 self.forget_send(request_id)
-                raise BitchatSendError("backend stdin refused the send") from exc
+                raise BitchatSendError(
+                    "backend stdin failed; inspect the mesh before replay"
+                    if submitted else "backend stdin refused the send",
+                    transient=not submitted,
+                ) from exc
             return request_id
 
     def _running_stdin(self) -> asyncio.StreamWriter:
@@ -450,9 +465,13 @@ class BitchatSubprocessTransport:
             pending.claimed = False
             raise
         except asyncio.CancelledError:
+            terminal = None
+            if pending.future.done() and not pending.future.cancelled():
+                if pending.future.exception() is None:
+                    terminal = pending.future.result()
             self._pending.pop(request_id, None)
             pending.future.cancel()
-            raise
+            raise SendCancelled(terminal) from None
         finally:
             if pending.future.done():
                 self._pending.pop(request_id, None)

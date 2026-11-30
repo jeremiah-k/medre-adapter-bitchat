@@ -406,3 +406,23 @@ def test_error_does_not_quote_backend_payload():
     with pytest.raises(BitchatProtocolError) as caught:
         parse_line(json.dumps({"v": {"untrusted": secret}}))
     assert secret not in str(caught.value)
+
+
+@pytest.mark.parametrize("known", [True, False, None])
+def test_goodbye_census_completeness_is_independent_of_release(known):
+    raw = {"v": 1, "type": "goodbye", "reason": "requested", "radio_released": True,
+           "os_held_links": []}
+    if known is not None:
+        raw["os_held_links_known"] = known
+    result = parse_line(json.dumps(raw))
+    assert isinstance(result, Goodbye)
+    assert result.radio_released is True
+    assert result.os_held_links_known is known
+
+
+def test_send_size_includes_newline():
+    overhead = len(encode_send_public("r", "").encode("utf-8")) + 1
+    text = "x" * (MAX_STDIN_LINE_BYTES - overhead)
+    assert len((encode_send_public("r", text) + "\n").encode()) == MAX_STDIN_LINE_BYTES
+    with pytest.raises(BitchatProtocolError, match="stdin bound"):
+        encode_send_public("r", text + "x")

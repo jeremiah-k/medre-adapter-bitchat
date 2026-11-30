@@ -397,3 +397,27 @@ async def test_stop_budget_keeps_ownership_of_a_late_spawn(fake_backend, monkeyp
         await transport.stop(shutdown_timeout=2)
     assert transport.returncode is not None
     assert not transport.cleanup_pending
+
+
+@pytest.mark.parametrize("observed", [False, True])
+def test_cancelled_wait_retains_observed_terminal_fact(observed):
+    from medre.adapters.bitchat.transport import SendCancelled, _PendingSend
+
+    async def exercise():
+        transport = BitchatSubprocessTransport(
+            command=[], logger=_logger, on_message=lambda event: None
+        )
+        future = asyncio.get_running_loop().create_future()
+        transport._pending["request"] = _PendingSend("request", future)
+        task = asyncio.create_task(transport.wait_send("request", 5))
+        await asyncio.sleep(0)
+        terminal = SendResult("request", "sent_local", "key", ("link",), (("link",),))
+        if observed:
+            future.set_result(terminal)
+        task.cancel()
+        with pytest.raises(SendCancelled) as caught:
+            await task
+        assert caught.value.terminal == (terminal if observed else None)
+        assert "request" not in transport._pending
+
+    asyncio.run(exercise())

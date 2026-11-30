@@ -75,3 +75,13 @@ local handoff result. [Android spam filter defaults](https://github.com/permissi
 
 The message key's sender and timestamp must agree with the corresponding
 message fields before the adapter uses the key for attribution or deduplication.
+
+### Cancellation and connection census
+
+After a command is submitted, cancellation is not evidence that nothing was
+transmitted. The adapter preserves an already observed local handoff and
+otherwise attempts to commit exact-attempt terminal uncertainty before
+propagating cancellation. An unconfirmed feedback write is not a guarantee
+against replay. The optional version-1 `os_held_links_known` field describes
+the completeness of the scoped OS observation, separately from local
+`radio_released`; absent values are unknown.

@@ -175,11 +175,12 @@ class SendResult:
 
 @dataclass(frozen=True, slots=True)
 class Goodbye:
-    """Last backend line; ``radio_released`` proves the radio handback."""
+    """Last backend line: local resource release and scoped OS observations."""
 
     reason: str
     radio_released: bool
     os_held_links: tuple[str, ...]
+    os_held_links_known: bool | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -210,7 +211,7 @@ def encode_send_public(request_id: str, text: str) -> str:
     """
     line = _send_public_line(request_id, text)
     try:
-        size = len(line.encode("utf-8"))
+        size = len(line.encode("utf-8")) + 1
     except UnicodeEncodeError as exc:
         raise BitchatProtocolError("send_public text is not valid UTF-8") from exc
     if size > MAX_STDIN_LINE_BYTES:
@@ -248,7 +249,7 @@ def fit_send_text(text: str) -> str:
         return (
             len(
                 _send_public_line(_SEND_REQUEST_ID_TEMPLATE, text[:end]).encode("utf-8")
-            )
+            ) + 1
             <= MAX_STDIN_LINE_BYTES
         )
 
@@ -444,10 +445,14 @@ def _parse_goodbye(raw: dict[str, Any]) -> Goodbye:
     radio_released = raw.get("radio_released")
     if not isinstance(radio_released, bool):
         raise BitchatProtocolError("goodbye radio_released must be a boolean")
+    known = raw.get("os_held_links_known")
+    if known is not None and not isinstance(known, bool):
+        raise BitchatProtocolError("goodbye os_held_links_known must be a boolean")
     return Goodbye(
         reason=str(reason),
         radio_released=radio_released,
         os_held_links=_str_list(raw.get("os_held_links")),
+        os_held_links_known=known,
     )
 
 

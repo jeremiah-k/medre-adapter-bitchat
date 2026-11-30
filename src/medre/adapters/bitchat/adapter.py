@@ -110,7 +110,7 @@ from medre.adapters.bitchat.protocol import (
     RadioState,
     SendResult,
 )
-from medre.adapters.bitchat.transport import BitchatSubprocessTransport
+from medre.adapters.bitchat.transport import BitchatSubprocessTransport, SendCancelled
 from medre.config.adapters.bitchat import BitchatConfig
 
 _ADAPTER_VERSION = "0.3.0"
@@ -727,10 +727,9 @@ class BitchatAdapter(AdapterContract):
             raise AdapterSendError("bitchat backend is not running", transient=True)
 
         provenance = result.attempt_provenance
-        if (
-            provenance is None
-            or getattr(self.ctx, "report_delivery_feedback", None) is None
-        ):
+        ctx = self.ctx
+        feedback_sink = ctx.report_delivery_feedback if ctx is not None else None
+        if provenance is None or feedback_sink is None:
             raise AdapterPermanentError(
                 "bitchat delivery requires attempt provenance and a feedback sink"
             )
@@ -776,7 +775,28 @@ class BitchatAdapter(AdapterContract):
             )
         except asyncio.TimeoutError:
             return self._defer_or_fail_on_budget(transport, result, request_id, channel)
-        except asyncio.CancelledError:
+        except SendCancelled as exc:
+            # Cancellation cannot erase a terminal fact already read from the
+            # child, or turn a submitted command into proof of non-delivery.
+            terminal = exc.terminal
+            feedback: DeferredHandoffCompleted | DeferredHandoffFailed
+            if terminal is not None and terminal.state == "sent_local":
+                feedback = DeferredHandoffCompleted(
+                    attempt_provenance=provenance,
+                    handoff=self._map_terminal_result(terminal, channel),
+                )
+            else:
+                feedback = DeferredHandoffFailed(
+                    attempt_provenance=provenance,
+                    outcome="permanent_failed",
+                    error=("backend send acceptance is unknown after cancellation; "
+                           "inspect before replay"),
+                )
+            try:
+                async with asyncio.timeout(1.0):
+                    await self._report_terminal_feedback(feedback_sink, feedback)
+            except TimeoutError:
+                _logger.warning("cancelled send finalization exceeded its deadline")
             raise
         except BitchatSendError as exc:
             self._sends_failed += 1
