@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+from unittest.mock import AsyncMock
 
 import pytest
 from medre.core.contracts.adapter import (
@@ -28,7 +29,8 @@ from medre_bitchat_tests.helpers.running_adapter import running_adapter
 
 from medre.adapters.bitchat.adapter import BitchatAdapter
 from medre.adapters.bitchat.errors import BitchatConnectionError
-from medre.adapters.bitchat.protocol import MessageEvent
+from medre.adapters.bitchat.protocol import MessageEvent, SendResult
+from medre.adapters.bitchat.transport import SendCancelled
 from medre.config.adapters.bitchat import BitchatConfig
 
 FAKE_PEER_ID = "aa" * 8
@@ -271,6 +273,40 @@ class TestSendMapping:
             assert result.native_channel_id == "#mesh"
             assert "fake-link-1" in result.note
             assert result.metadata["bitchat"]["send_state"] == "sent_local"
+
+    @pytest.mark.parametrize("observed_terminal", [True, False])
+    async def test_cancelled_submission_reports_exact_attempt_feedback(
+        self, make_adapter_context, feedback_collector, monkeypatch, observed_terminal
+    ):
+        async with running_adapter(make_adapter_context) as adapter:
+            request_id = "send-cancelled"
+            native_key = _stable_key(FAKE_PEER_ID, 1700000000000, "outbound text")
+            terminal = (
+                SendResult(
+                    request_id, "sent_local", native_key, ("link",), (("link",),)
+                )
+                if observed_terminal
+                else None
+            )
+            transport = adapter._transport
+            monkeypatch.setattr(
+                transport, "send_public", AsyncMock(return_value=request_id)
+            )
+            monkeypatch.setattr(
+                transport, "wait_send", AsyncMock(side_effect=SendCancelled(terminal))
+            )
+            render = make_render("outbound text")
+            with pytest.raises(asyncio.CancelledError):
+                await adapter.deliver(render)
+
+            (feedback,) = feedback_collector.feedback
+            assert feedback.attempt_provenance is render.attempt_provenance
+            if observed_terminal:
+                assert feedback.handoff.native_message_id == native_key
+                assert feedback.handoff.confirmation_level == "local_transport"
+            else:
+                assert feedback.outcome == "permanent_failed"
+                assert "inspect before replay" in feedback.error
 
     @pytest.mark.parametrize(
         "state", ["no_link", "no_radio", "overflow", "partial", "uncertain"]
