@@ -400,8 +400,11 @@ class BitchatSubprocessTransport:
                 submitted = request_id in self._pending
                 self.forget_send(request_id)
                 raise BitchatSendError(
-                    "backend stdin failed; inspect the mesh before replay"
-                    if submitted else "backend stdin refused the send",
+                    (
+                        "backend stdin failed; inspect the mesh before replay"
+                        if submitted
+                        else "backend stdin refused the send"
+                    ),
                     transient=not submitted,
                 ) from exc
             return request_id

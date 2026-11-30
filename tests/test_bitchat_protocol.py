@@ -410,8 +410,13 @@ def test_error_does_not_quote_backend_payload():
 
 @pytest.mark.parametrize("known", [True, False, None])
 def test_goodbye_census_completeness_is_independent_of_release(known):
-    raw = {"v": 1, "type": "goodbye", "reason": "requested", "radio_released": True,
-           "os_held_links": []}
+    raw = {
+        "v": 1,
+        "type": "goodbye",
+        "reason": "requested",
+        "radio_released": True,
+        "os_held_links": [],
+    }
     if known is not None:
         raw["os_held_links_known"] = known
     result = parse_line(json.dumps(raw))

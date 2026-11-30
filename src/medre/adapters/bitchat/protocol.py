@@ -249,7 +249,8 @@ def fit_send_text(text: str) -> str:
         return (
             len(
                 _send_public_line(_SEND_REQUEST_ID_TEMPLATE, text[:end]).encode("utf-8")
-            ) + 1
+            )
+            + 1
             <= MAX_STDIN_LINE_BYTES
         )
 

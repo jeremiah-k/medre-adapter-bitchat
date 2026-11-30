@@ -789,8 +789,10 @@ class BitchatAdapter(AdapterContract):
                 feedback = DeferredHandoffFailed(
                     attempt_provenance=provenance,
                     outcome="permanent_failed",
-                    error=("backend send acceptance is unknown after cancellation; "
-                           "inspect before replay"),
+                    error=(
+                        "backend send acceptance is unknown after cancellation; "
+                        "inspect before replay"
+                    ),
                 )
             try:
                 async with asyncio.timeout(1.0):
