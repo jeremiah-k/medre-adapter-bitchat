@@ -328,6 +328,12 @@ class BitchatAdapter(AdapterContract):
         health_epoch = self._health_lifecycle_epoch
         transport: BitchatSubprocessTransport | None = None
         try:
+            if self._feedback_journal is not None:
+                if not await self._feedback_journal.close():
+                    raise RuntimeError("bitchat still owns uncheckpointed terminal evidence")
+                self._feedback_journal = None
+                if epoch != self._callback_admission_epoch:
+                    raise asyncio.CancelledError("bitchat startup was stopped or superseded")
             self._mark_started(ctx)
             transport = BitchatSubprocessTransport(
                 command=self._config.effective_backend_command(),
@@ -371,8 +377,8 @@ class BitchatAdapter(AdapterContract):
                 self.ctx = None
                 self._start_time = None
                 if self._feedback_journal is not None:
-                    await self._feedback_journal.close()
-                    self._feedback_journal = None
+                    if await self._feedback_journal.close():
+                        self._feedback_journal = None
                 self._starting = False
             raise
 
@@ -398,7 +404,12 @@ class BitchatAdapter(AdapterContract):
         core never keeps an unfinalizable attempt.
         """
         if self._stop_task is None:
-            if not self._started and self._transport is None:
+            if (
+                not self._started
+                and not self._starting
+                and self._transport is None
+                and self._feedback_journal is None
+            ):
                 return
             self._stop_task = asyncio.create_task(
                 self._stop_backend(max(0.0, timeout)), name="bitchat-adapter-stop"
@@ -437,8 +448,17 @@ class BitchatAdapter(AdapterContract):
                         )
         finally:
             if self._feedback_journal is not None:
-                await self._feedback_journal.close()
-                self._feedback_journal = None
+                closed = await self._feedback_journal.close(
+                    timeout=max(0.0, deadline - loop.time())
+                )
+                if closed and not self._feedback_tasks:
+                    self._feedback_journal = None
+                else:
+                    # Late callbacks may still stage evidence. Retain ownership
+                    # until the next start confirms its checkpoint.
+                    _logger.warning(
+                        "Bitchat retains terminal evidence for checkpoint recovery"
+                    )
             if self._transport is None or not self._transport.owns_backend:
                 self._transport = None
             self._starting = False

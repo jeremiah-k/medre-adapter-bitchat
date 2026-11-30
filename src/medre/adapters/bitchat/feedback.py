@@ -45,6 +45,7 @@ class TerminalFeedbackJournal:
         self._flush_lock = asyncio.Lock()
         self._retry_task: asyncio.Task[None] | None = None
         self._closed = False
+        self._close_task: asyncio.Task[None] | None = None
         self._dirty = False
 
     async def load(self) -> None:
@@ -166,9 +167,31 @@ class TerminalFeedbackJournal:
         finally:
             self._retry_task = None
 
-    async def close(self) -> None:
+    async def close(self, timeout: float = 1.0) -> bool:
+        """Stop retries and checkpoint remaining evidence, without calling the sink.
+
+        A timed-out checkpoint remains owned by this journal. The caller must
+        retain it and retry closure before replacing it with a new lifecycle.
+        """
         self._closed = True
+        if self._close_task is None or self._close_task.done():
+            self._close_task = asyncio.create_task(self._checkpoint_on_close())
+        task = self._close_task
+        done, _ = await asyncio.wait({task}, timeout=max(0.0, timeout))
+        if not done:
+            return False
+        return not self._dirty and not self._reserved and not self._reporting
+
+    async def _checkpoint_on_close(self) -> None:
         task = self._retry_task
         if task is not None:
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
+        try:
+            async with self._flush_lock:
+                await self._write(dict(self._pending))
+        except Exception as exc:
+            self._ctx.logger.warning(
+                "Bitchat terminal feedback shutdown checkpoint failed (%s)",
+                type(exc).__name__,
+            )

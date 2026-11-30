@@ -103,3 +103,40 @@ async def test_stalled_feedback_does_not_delay_another_checkpoint(make_adapter_c
         release.set()
         await first_flush
         await journal.close()
+
+
+async def test_close_retries_checkpoint_without_reporting(make_adapter_context):
+    ctx = make_adapter_context("b1")
+    ctx.commit_checkpoint = AsyncMock(side_effect=[RuntimeError("busy"), None])
+    report = AsyncMock(return_value="committed")
+    journal = TerminalFeedbackJournal(ctx, report)
+    feedback = _refused()
+    assert journal.reserve(feedback.attempt_provenance)
+    journal.stage(feedback)
+    assert not await journal.close()
+    assert await journal.close()
+    report.assert_not_awaited()
+    assert '"outbox_id":"outbox"' in ctx.commit_checkpoint.await_args.args[2]
+
+
+async def test_close_timeout_retains_checkpoint_owner(make_adapter_context):
+    ctx = make_adapter_context("b1")
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    async def commit(*args):
+        entered.set()
+        await release.wait()
+
+    ctx.commit_checkpoint = commit
+    journal = TerminalFeedbackJournal(ctx, AsyncMock())
+    feedback = _refused()
+    assert journal.reserve(feedback.attempt_provenance)
+    journal.stage(feedback)
+    try:
+        assert not await journal.close(timeout=0.0)
+        await asyncio.wait_for(entered.wait(), 1.0)
+        assert not await journal.close(timeout=0.0)
+    finally:
+        release.set()
+        assert await journal.close()
