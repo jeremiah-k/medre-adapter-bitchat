@@ -697,27 +697,23 @@ class BitchatAdapter(AdapterContract):
         :class:`~medre.adapters.bitchat.renderer.BitchatRenderer`
         (``{"text": ..., "channel": ...}``).
 
-        The call waits the configured budget for one terminal
-        ``send_result`` and maps it per the contract: ``sent_local`` is a
-        completed local BLE handoff; ``no_link``/``no_radio``/``overflow``
-        /``partial``/``uncertain`` are honest transient failures;
-        ``too_large``/``invalid`` are permanent payload refusals. When the
-        budget expires with only ``queued`` admission proven, the delivery
-        is accepted under the deferred contract — which requires immutable
-        attempt provenance and an installed ``report_delivery_feedback``
-        sink; without them the budget expiry raises a transient send
-        error and core's own retry policy owns the redelivery.
+        Before submission, require immutable attempt provenance and an
+        installed delivery-feedback sink. Within the send budget,
+        ``sent_local`` establishes a completed local BLE handoff.
+        ``no_link``, ``no_radio`` and ``overflow`` permit a retry.
+        ``partial``, ``uncertain`` and missing admission evidence after
+        submission require inspection before replay. An observed ``queued``
+        admission can defer the attempt to the delivery-feedback sink.
 
         Raises
         ------
         AdapterPermanentError
             Non-RenderingResult input, malformed payload, channel
-            mismatch, foreign attempt provenance, or a backend payload refusal (``too_large`` /
-            ``invalid``).
+            mismatch, missing or foreign attempt provenance, missing
+            feedback sink, permanent backend refusal, or uncertain handoff.
         AdapterSendError
-            Backend not running, refused submission, budget expiry
-            without deferrable provenance, or a terminal non-handoff
-            send state.
+            Backend unavailable before submission, capacity refusal, or a
+            terminal result establishing that no writer took a frame.
         asyncio.CancelledError
             Propagates without swallowing task cancellation.
         """
