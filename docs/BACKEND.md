@@ -73,7 +73,11 @@ or retained outcomes. At capacity, the adapter refuses further submissions
 until space is available. A pending outcome for the same outbox item also
 blocks another native submission. A legacy MEDRE sink can return without an
 acknowledgement. The adapter preserves that callback contract without counting
-the result as a confirmed commit. Feedback never triggers a BLE send.
+the result as a confirmed commit. Feedback never triggers a BLE send. On shutdown, the journal attempts a final
+checkpoint within the remaining stop budget, without waiting for feedback
+reporting. If that checkpoint cannot settle, the same adapter instance retains
+ownership and refuses to replace the journal on restart until it is safe to do
+so. An unavailable checkpoint store still leaves a process-crash window.
 
 Bitchat Android 2.2.0 applies a default per-sender public message budget of
 1,200 characters that refills at 20 characters per second. Allow the budget to

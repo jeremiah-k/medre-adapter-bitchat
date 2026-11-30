@@ -328,12 +328,18 @@ class BitchatAdapter(AdapterContract):
         health_epoch = self._health_lifecycle_epoch
         transport: BitchatSubprocessTransport | None = None
         try:
-            if self._feedback_journal is not None:
-                if not await self._feedback_journal.close():
-                    raise RuntimeError("bitchat still owns uncheckpointed terminal evidence")
-                self._feedback_journal = None
+            previous_journal = self._feedback_journal
+            if previous_journal is not None:
+                closed = await previous_journal.close()
                 if epoch != self._callback_admission_epoch:
-                    raise asyncio.CancelledError("bitchat startup was stopped or superseded")
+                    raise asyncio.CancelledError(
+                        "bitchat startup was stopped or superseded"
+                    )
+                if not closed:
+                    raise RuntimeError(
+                        "bitchat still owns uncheckpointed terminal evidence"
+                    )
+                self._feedback_journal = None
             self._mark_started(ctx)
             transport = BitchatSubprocessTransport(
                 command=self._config.effective_backend_command(),
@@ -371,7 +377,11 @@ class BitchatAdapter(AdapterContract):
                     )
             await transport.start(self._config.startup_timeout_seconds)
         except (asyncio.CancelledError, Exception):
-            if self._stop_task is None and self._transport is transport:
+            if (
+                epoch == self._callback_admission_epoch
+                and self._stop_task is None
+                and self._transport is transport
+            ):
                 if transport is None or not transport.owns_backend:
                     self._transport = None
                 self.ctx = None
