@@ -68,5 +68,10 @@ Delivery requires a MEDRE attempt identity and feedback sink before submission.
 Guarded rejections and unconfirmed writes have separate counters. A legacy
 sink's empty response is unconfirmed. Feedback never triggers another BLE send.
 
+Bitchat Android 2.2.0 applies a default per-sender public message budget of
+1,200 characters that refills at 20 characters per second. Allow the budget to
+refill between long messages and verify the text on the phone as well as the
+local handoff result. [Android spam filter defaults](https://github.com/permissionlesstech/bitchat-android/blob/v2.2.0/app/src/main/java/com/bitchat/android/spam/SpamFilterConfig.kt)
+
 The message key's sender and timestamp must agree with the corresponding
 message fields before the adapter uses the key for attribution or deduplication.
