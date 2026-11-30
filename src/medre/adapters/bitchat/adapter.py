@@ -30,7 +30,9 @@ Contract mapping (backend fact → adapter behavior)
                                          ``confirmation_level="local_transport"``
                                          — completed local BLE handoff
 ``send_result`` ``no_link``/``no_radio``/``AdapterSendError`` (transient) —
-``overflow``/``partial``/``uncertain``   honest failure
+``overflow``                            no local handoff
+``send_result`` ``partial``/``uncertain`` ``AdapterPermanentError`` — a
+                                         complete handoff is unconfirmed
 ``send_result`` ``too_large``/``invalid`` ``AdapterPermanentError`` — the
                                          payload can never be admitted
 ``send_result`` ``queued`` only          intermediate; the deliver wait
@@ -41,13 +43,11 @@ only                                     provenance: ``disposition="deferred"``,
                                          the terminal result is reported later
                                          through ``report_delivery_feedback``
                                          (``sent_local`` → completed;
-                                         refusals → ``permanent_failed``;
+                                         unconfirmed or invalid sends →
+                                         ``permanent_failed``; definite
                                          transport failures → ``exhausted``).
-                                         Without attempt provenance or a
-                                         feedback sink the adapter never
-                                         accepts deferred work — the budget
-                                         expiry raises a transient send error
-                                         instead
+                                         A send requires attempt provenance
+                                         and a feedback sink before submission
 =======================================  =======================================
 
 Dedup is native-ID based: the adapter suppresses repeated deliveries of
@@ -62,6 +62,7 @@ import asyncio
 import logging
 import time as _time
 from collections import OrderedDict
+from collections.abc import Awaitable, Callable
 from typing import Any
 
 from medre.core.contracts.adapter import (
@@ -77,6 +78,7 @@ from medre.core.contracts.delivery import (
     AdapterHandoffResult,
     DeferredHandoffCompleted,
     DeferredHandoffFailed,
+    DeliveryFeedback,
 )
 from medre.core.events.canonical import CanonicalEvent
 from medre.core.rendering.renderer import RenderingResult
@@ -207,6 +209,8 @@ class BitchatAdapter(AdapterContract):
         self._send_failure_states: dict[str, int] = {}
         self._deferred_by_request: dict[str, Any] = {}
         self._deferred_finalized: int = 0
+        self._deferred_feedback_rejected: int = 0
+        self._deferred_feedback_unconfirmed: int = 0
 
         # Health snapshot.
         self._last_health: str | None = None
@@ -889,7 +893,6 @@ class BitchatAdapter(AdapterContract):
         )
         if sink is None:
             return
-        self._deferred_finalized += 1
         if send_result.state == "sent_local":
             self._sends_completed_local += 1
             handoff = AdapterHandoffResult(
@@ -925,18 +928,38 @@ class BitchatAdapter(AdapterContract):
             )
         self._schedule_feedback(sink, feedback)
 
-    def _schedule_feedback(self, sink, feedback) -> None:
-        try:
-            task = asyncio.ensure_future(sink(feedback))
-        except Exception as exc:
-            _logger.warning(
-                "delivery feedback sink rejected a deferred finalization (%s)",
-                type(exc).__name__,
-            )
-            return
+    def _schedule_feedback(
+        self,
+        sink: Callable[[DeliveryFeedback], Awaitable[str | None]],
+        feedback: DeferredHandoffCompleted | DeferredHandoffFailed,
+    ) -> None:
+        task = asyncio.create_task(self._report_terminal_feedback(sink, feedback))
         self._feedback_tasks.add(task)
         task.add_done_callback(self._feedback_tasks.discard)
-        task.add_done_callback(_contain_feedback_exception)
+
+    async def _report_terminal_feedback(
+        self,
+        sink: Callable[[DeliveryFeedback], Awaitable[str | None]],
+        feedback: DeferredHandoffCompleted | DeferredHandoffFailed,
+    ) -> None:
+        try:
+            result = await sink(feedback)
+        except asyncio.CancelledError:
+            self._deferred_feedback_unconfirmed += 1
+            raise
+        except Exception as exc:
+            _logger.warning(
+                "delivery feedback sink failed to acknowledge finalization (%s)",
+                type(exc).__name__,
+            )
+            self._deferred_feedback_unconfirmed += 1
+            return
+        if result == "committed":
+            self._deferred_finalized += 1
+        elif result == "rejected":
+            self._deferred_feedback_rejected += 1
+        else:
+            self._deferred_feedback_unconfirmed += 1
 
     def _fail_abandoned_deferred_sends(self) -> None:
         """Finalize deferred work whose backend can no longer report a result."""
@@ -1006,6 +1029,8 @@ class BitchatAdapter(AdapterContract):
             "sends_completed_local": self._sends_completed_local,
             "sends_deferred": self._sends_deferred,
             "sends_deferred_finalized": self._deferred_finalized,
+            "deferred_feedback_rejected": self._deferred_feedback_rejected,
+            "deferred_feedback_unconfirmed": self._deferred_feedback_unconfirmed,
             "sends_failed": self._sends_failed,
             "send_failure_states": dict(self._send_failure_states),
             "backend_running": transport.running if transport else False,
@@ -1047,13 +1072,3 @@ class BitchatAdapter(AdapterContract):
     def get_codec(self) -> BitchatCodec:
         """Return the adapter's codec."""
         return self._codec
-
-
-def _contain_feedback_exception(done: asyncio.Task[Any]) -> None:
-    """Contain feedback sink failures; core owns lifecycle authority."""
-    if done.cancelled() or done.exception() is None:
-        return
-    _logger.warning(
-        "delivery feedback sink rejected a deferred finalization (%s)",
-        type(done.exception()).__name__,
-    )

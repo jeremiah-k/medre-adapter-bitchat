@@ -10,7 +10,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from datetime import datetime, timezone
-from typing import Any, AsyncGenerator, Callable
+from typing import Any, AsyncGenerator, Callable, Literal
 
 import pytest
 from medre_bitchat_tests.helpers.async_utils import wait_until  # noqa: F401
@@ -58,9 +58,15 @@ class _FeedbackCollector:
 
     def __init__(self) -> None:
         self.feedback: list[Any] = []
+        self.result: Literal["committed", "rejected", "unconfirmed"] | None = (
+            "committed"
+        )
 
-    async def __call__(self, feedback: Any) -> None:
+    async def __call__(
+        self, feedback: Any
+    ) -> Literal["committed", "rejected", "unconfirmed"] | None:
         self.feedback.append(feedback)
+        return self.result
 
 
 @pytest.fixture

@@ -309,11 +309,21 @@ class TestSendMapping:
             with pytest.raises(AdapterPermanentError):
                 await adapter.deliver(make_render("hello"))
 
+    @pytest.mark.parametrize(
+        ("acknowledgement", "counts"),
+        [
+            ("committed", (1, 0, 0)),
+            ("rejected", (0, 1, 0)),
+            ("unconfirmed", (0, 0, 1)),
+            (None, (0, 0, 1)),
+        ],
+    )
     async def test_queued_only_budget_expiry_defers_with_provenance(
-        self, make_adapter_context, feedback_collector
+        self, make_adapter_context, feedback_collector, acknowledgement, counts
     ):
         # 400 ms delay exceeds the 0.2 s budget: only `queued` admission
         # is proven when deliver must return.
+        feedback_collector.result = acknowledgement
         async with running_adapter(
             make_adapter_context,
             backend={"send_delay_ms": 400},
@@ -355,7 +365,12 @@ class TestSendMapping:
             assert feedback.attempt_provenance is provenance
             assert feedback.handoff.disposition == "transport_handoff"
             assert feedback.handoff.native_message_id.startswith("bitchat.pub.v1:")
-            assert adapter.diagnostics()["sends_deferred_finalized"] == 1
+            diagnostics = adapter.diagnostics()
+            assert (
+                diagnostics["sends_deferred_finalized"],
+                diagnostics["deferred_feedback_rejected"],
+                diagnostics["deferred_feedback_unconfirmed"],
+            ) == counts
 
     async def test_deferred_budget_expiry_reports_late_failure(
         self, make_adapter_context, feedback_collector

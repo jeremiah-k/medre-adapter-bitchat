@@ -25,6 +25,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+import pytest
 from medre.core.contracts.adapter import (
     AdapterContext,
     AdapterContract,
@@ -194,7 +195,12 @@ class RouteWiring:
         )
 
     async def start(
-        self, routes: list[Route], make_context: Any, db_path: Path
+        self,
+        routes: list[Route],
+        make_context: Any,
+        db_path: Path,
+        *,
+        defer_send: bool = False,
     ) -> tuple[BitchatAdapter, InMemorySourceAdapter, InMemorySinkAdapter]:
         self.storage = SQLiteStorage(db_path=str(db_path))
         await self.storage.initialize()
@@ -204,7 +210,10 @@ class RouteWiring:
             BitchatConfig(
                 adapter_id=BITCHAT_NODE_ID,
                 connection_type="subprocess",
-                backend_command=backend_argv(),
+                backend_command=(
+                    backend_argv(send_delay_ms=700) if defer_send else backend_argv()
+                ),
+                send_result_timeout_seconds=0.3 if defer_send else 5.0,
             )
         )
         self.runner = PipelineRunner(
@@ -231,6 +240,7 @@ class RouteWiring:
         assert self.runner is not None
         ctx = make_context(adapter_id)
         ctx.publish_inbound = self.runner.handle_ingress
+        ctx.report_delivery_feedback = self.runner._record_delivery_feedback
         return ctx
 
     async def teardown(self) -> None:
@@ -254,7 +264,10 @@ def _mesh_message(text: str, peer_id: str, ts: int, digest: str) -> MessageEvent
     )
 
 
-async def test_source_to_bitchat_route_proof(make_adapter_context, tmp_path):
+@pytest.mark.parametrize("defer_send", [False, True])
+async def test_source_to_bitchat_route_proof(
+    make_adapter_context, tmp_path, defer_send
+):
     """source → bitchat: one configured route completes a local BLE
     handoff against the fake backend."""
     source = InMemorySourceAdapter(SOURCE_ADAPTER_ID)
@@ -263,15 +276,24 @@ async def test_source_to_bitchat_route_proof(make_adapter_context, tmp_path):
     wiring.register_bitchat_renderer(BITCHAT_NODE_ID)
     try:
         adapter, _, _ = await wiring.start(
-            [wiring.route_to_bitchat()], make_adapter_context, tmp_path / "routes.db"
+            [wiring.route_to_bitchat()],
+            make_adapter_context,
+            tmp_path / "routes.db",
+            defer_send=defer_send,
         )
-        await source.publish(source.make_body_event("hello from the source context"))
-        await wait_until(
-            lambda: adapter.diagnostics()["sends_completed_local"] == 1,
-            timeout=5.0,
-        )
+        event = source.make_body_event("hello from the source context")
+        await source.publish(event)
+        assert wiring.storage is not None
+
+        async def stored_handoff():
+            receipts = await wiring.storage.list_receipts_for_event(event.event_id)
+            return [receipt for receipt in receipts if receipt.status == "sent"]
+
+        assert await wait_until(stored_handoff, timeout=5.0)
+        assert len(await stored_handoff()) == 1
         diagnostics = adapter.diagnostics()
         assert diagnostics["sends_submitted"] == 1
+        assert diagnostics["sends_deferred"] == int(defer_send)
         assert diagnostics["sends_completed_local"] == 1
         assert diagnostics["sends_failed"] == 0
         assert diagnostics["messages_relayed"] == 0

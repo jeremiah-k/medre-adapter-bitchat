@@ -64,6 +64,9 @@ send-result mapping lives in `adapter.py`:
 | `goodbye` `radio_released`                                                                           | positive evidence of clean radio release                                                |
 
 Delivery requires a MEDRE attempt identity and feedback sink before submission.
+`sends_deferred_finalized` counts only feedback with a confirmed MEDRE commit.
+Guarded rejections and unconfirmed writes have separate counters. A legacy
+sink's empty response is unconfirmed. Feedback never triggers another BLE send.
 
 The message key's sender and timestamp must agree with the corresponding
 message fields before the adapter uses the key for attribution or deduplication.
