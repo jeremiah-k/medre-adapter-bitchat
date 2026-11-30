@@ -352,8 +352,9 @@ class BitchatSubprocessTransport:
                 pending.future.set_exception(
                     BitchatSendError(
                         "backend ended before a terminal send result arrived "
-                        f"(state so far: {'queued' if pending.queued else 'none'})",
-                        transient=True,
+                        f"(state so far: {'queued' if pending.queued else 'none'}); "
+                        "inspect the mesh before replay",
+                        transient=False,
                     )
                 )
 
@@ -425,7 +426,9 @@ class BitchatSubprocessTransport:
         pending = self._pending.get(request_id)
         if pending is None:
             raise BitchatSendError(
-                f"unknown send request {request_id!r}", transient=not self.running
+                "no terminal result is available for the submitted send; "
+                "inspect the mesh before replay",
+                transient=False,
             )
         pending.claimed = True
         try:
@@ -440,8 +443,9 @@ class BitchatSubprocessTransport:
                 self._pending.pop(request_id, None)
                 pending.future.cancel()
                 raise BitchatSendError(
-                    "backend did not acknowledge queue admission before the deadline",
-                    transient=True,
+                    "backend did not acknowledge queue admission before the deadline; "
+                    "inspect the mesh before replay",
+                    transient=False,
                 ) from None
             pending.claimed = False
             raise

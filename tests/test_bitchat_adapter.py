@@ -68,6 +68,15 @@ def make_render(text: str, adapter_id: str = "b1") -> RenderingResult:
         target_adapter=adapter_id,
         target_channel="#mesh",
         payload={"text": text, "channel": "#mesh"},
+        attempt_provenance=DeliveryAttemptProvenance(
+            event_id="evt-1",
+            delivery_plan_id="plan-1",
+            outbox_id="outbox-1",
+            attempt_number=1,
+            target_adapter=adapter_id,
+            target_channel="#mesh",
+            source="live",
+        ),
     )
 
 
@@ -266,7 +275,7 @@ class TestSendMapping:
     @pytest.mark.parametrize(
         "state", ["no_link", "no_radio", "overflow", "partial", "uncertain"]
     )
-    async def test_transport_failure_states_are_transient(
+    async def test_transport_failure_states_classify_replay_safety(
         self, make_adapter_context, state
     ):
         async with running_adapter(
@@ -276,7 +285,9 @@ class TestSendMapping:
         ) as adapter:
             with pytest.raises(AdapterSendError) as excinfo:
                 await adapter.deliver(make_render("hello"))
-            assert excinfo.value.transient is True
+            assert excinfo.value.transient is (
+                state in {"no_link", "no_radio", "overflow"}
+            )
             assert state in str(excinfo.value)
             assert adapter.diagnostics()["send_failure_states"][state] == 1
 
@@ -445,18 +456,53 @@ class TestSendMapping:
             assert not transport._pending
             assert writes == []
 
-    async def test_budget_expiry_without_provenance_fails_honestly(
-        self, make_adapter_context
+    @pytest.mark.parametrize("missing", ["attempt", "feedback"])
+    async def test_missing_deferred_prerequisite_prevents_submission(
+        self, make_adapter_context, monkeypatch, missing
     ):
-        async with running_adapter(
-            make_adapter_context,
-            backend={"send_delay_ms": 400},
-            send_result_timeout_seconds=0.2,
-        ) as adapter:
-            with pytest.raises(AdapterSendError) as excinfo:
-                await adapter.deliver(make_render("hello"))
-            assert excinfo.value.transient is True
-            assert "attempt provenance" in str(excinfo.value)
+        async with running_adapter(make_adapter_context) as adapter:
+            transport = adapter._transport
+            assert transport is not None
+            from unittest.mock import AsyncMock
+
+            send = AsyncMock()
+            monkeypatch.setattr(transport, "send_public", send)
+            render = make_render("hello")
+            if missing == "attempt":
+                object.__setattr__(render, "attempt_provenance", None)
+            else:
+                object.__setattr__(adapter.ctx, "report_delivery_feedback", None)
+            with pytest.raises(AdapterPermanentError, match="attempt provenance"):
+                await adapter.deliver(render)
+            send.assert_not_called()
+
+    async def test_queued_wait_cannot_register_deferral_after_stop_begins(
+        self, make_adapter_context, monkeypatch
+    ):
+        from unittest.mock import AsyncMock, Mock
+
+        async with running_adapter(make_adapter_context) as adapter:
+            transport = adapter._transport
+            assert transport is not None
+            forget = Mock()
+
+            with monkeypatch.context() as patch:
+
+                async def expire_during_stop(request_id, timeout):
+                    patch.setattr(adapter, "_started", False)
+                    raise TimeoutError
+
+                patch.setattr(
+                    transport, "send_public", AsyncMock(return_value="admitted")
+                )
+                patch.setattr(transport, "wait_send", expire_during_stop)
+                patch.setattr(transport, "forget_send", forget)
+                with pytest.raises(
+                    AdapterPermanentError, match="stopped after the send was admitted"
+                ):
+                    await adapter.deliver(make_render("hello"))
+            forget.assert_called_once_with("admitted")
+            assert not adapter._deferred_by_request
 
     async def test_deliver_refuses_non_rendering_result(self, make_adapter_context):
         async with running_adapter(make_adapter_context) as adapter:
@@ -578,6 +624,7 @@ class TestSendMapping:
                 target_channel="#mesh",
                 payload={"text": "hello", "channel": "#mesh"},
                 before_native_send=grant,
+                attempt_provenance=make_render("hello").attempt_provenance,
             )
             result = await adapter.deliver(render)
             assert result.disposition == "transport_handoff"

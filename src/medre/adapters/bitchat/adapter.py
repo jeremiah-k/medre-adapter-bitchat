@@ -718,27 +718,32 @@ class BitchatAdapter(AdapterContract):
         # foreign target. (The one-use ``before_native_send`` grant is a
         # radio-plan dispatch concern; bitchat public text is one
         # ``send_public`` per message and does not implement radio plans.)
-        if result.attempt_provenance is not None:
-            if DeliveryAttemptProvenance is None or not isinstance(
-                result.attempt_provenance, DeliveryAttemptProvenance
-            ):
-                raise AdapterPermanentError(
-                    "bitchat attempt provenance must be " "DeliveryAttemptProvenance"
-                )
-            if result.attempt_provenance.target_adapter != self.adapter_id:
-                raise AdapterPermanentError(
-                    "core-bound bitchat adapter differs from durable target"
-                )
-            if (result.attempt_provenance.target_channel or self._config.channel) != (
-                result.target_channel or self._config.channel
-            ):
-                raise AdapterPermanentError(
-                    "core-bound bitchat channel differs from durable target"
-                )
-
         transport = self._transport
         if transport is None or not self._started or not transport.running:
             raise AdapterSendError("bitchat backend is not running", transient=True)
+
+        provenance = result.attempt_provenance
+        if (
+            provenance is None
+            or getattr(self.ctx, "report_delivery_feedback", None) is None
+        ):
+            raise AdapterPermanentError(
+                "bitchat delivery requires attempt provenance and a feedback sink"
+            )
+        if DeliveryAttemptProvenance is None or not isinstance(
+            provenance, DeliveryAttemptProvenance
+        ):
+            raise AdapterPermanentError(
+                "bitchat attempt provenance must be DeliveryAttemptProvenance"
+            )
+        if provenance.target_adapter != self.adapter_id:
+            raise AdapterPermanentError(
+                "core-bound bitchat adapter differs from durable target"
+            )
+        if (provenance.target_channel or self._config.channel) != channel:
+            raise AdapterPermanentError(
+                "core-bound bitchat channel differs from durable target"
+            )
 
         if result.before_native_send is not None:
             await result.before_native_send()
@@ -823,17 +828,9 @@ class BitchatAdapter(AdapterContract):
                 "backend send capacity is full (send_result overflow)",
                 transient=True,
             )
-        if state == "partial":
-            raise AdapterSendError(
-                "some frames may have been written with no common link "
-                "generation confirmed (send_result partial)",
-                transient=True,
-            )
-        # uncertain — shutdown or writer failure prevented a terminal BLE
-        # result.
-        raise AdapterSendError(
-            "backend could not reach a terminal BLE result " "(send_result uncertain)",
-            transient=True,
+        raise AdapterPermanentError(
+            f"backend could not confirm a complete BLE handoff (send_result {state}); "
+            "inspect the mesh before replay"
         )
 
     def _defer_or_fail_on_budget(
@@ -845,25 +842,16 @@ class BitchatAdapter(AdapterContract):
     ) -> AdapterHandoffResult:
         """Budget expiry: defer when provable, otherwise fail honestly."""
         provenance = result.attempt_provenance
-        sink = (
-            getattr(self.ctx, "report_delivery_feedback", None)
-            if self.ctx is not None
-            else None
-        )
-        if provenance is None or sink is None:
+        if (
+            not self._started
+            or self._transport is not transport
+            or not transport.running
+            or provenance is None
+        ):
             transport.forget_send(request_id)
             self._sends_failed += 1
-            raise AdapterSendError(
-                "no terminal send result within the configured budget and "
-                "the delivery cannot be deferred without attempt provenance "
-                "and a feedback sink",
-                transient=True,
-            )
-        if DeliveryAttemptProvenance is not None and not isinstance(
-            provenance, DeliveryAttemptProvenance
-        ):
             raise AdapterPermanentError(
-                "bitchat attempt provenance must be DeliveryAttemptProvenance"
+                "backend stopped after the send was admitted; inspect the mesh before replay"
             )
         self._sends_deferred += 1
         self._deferred_by_request[request_id] = provenance
@@ -929,7 +917,8 @@ class BitchatAdapter(AdapterContract):
                 attempt_provenance=provenance,
                 outcome=(
                     "permanent_failed"
-                    if send_result.state in ("too_large", "invalid")
+                    if send_result.state
+                    in ("too_large", "invalid", "partial", "uncertain")
                     else "exhausted"
                 ),
                 error=f"send_result {send_result.state}",

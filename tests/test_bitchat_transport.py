@@ -212,7 +212,7 @@ async def test_backend_eof_fails_pending_sends(fake_backend_factory):
     transport._process.kill()
     with pytest.raises(BitchatSendError) as excinfo:
         await transport.wait_send(request_id, timeout=5.0)
-    assert excinfo.value.transient is True
+    assert excinfo.value.transient is False
     await transport.stop(shutdown_timeout=3.0)
     await process.aclose()
 
@@ -302,7 +302,7 @@ async def test_timeout_without_queue_admission_is_not_deferred():
     transport._pending["r"] = _PendingSend(request_id="r", future=future)
     with pytest.raises(BitchatSendError, match="queue admission") as exc:
         await transport.wait_send("r", timeout=0.0)
-    assert exc.value.transient
+    assert not exc.value.transient
     assert future.cancelled()
     assert "r" not in transport._pending
 

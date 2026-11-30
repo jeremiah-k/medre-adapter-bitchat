@@ -49,18 +49,21 @@ a send and uses Witchat's result frames as admission and handoff evidence.
 The renderer accounts for both UTF-8 body size and JSON escaping. The
 send-result mapping lives in `adapter.py`:
 
-| Backend fact                                                        | Adapter behavior                                                                        |
-| ------------------------------------------------------------------- | --------------------------------------------------------------------------------------- |
-| `radio_state` `ready`                                               | adapter readiness: `healthy` when ready, `degraded` with the backend `reason` when not  |
-| `radio_state` `links` / `neighbors`                                 | non-negative counts, alongside the separate `link_ids` list                             |
-| `message` `provenance=live`                                         | published inbound with the stable key as native ref                                     |
-| `message` `provenance=gossip`                                       | not forwarded by default                                                                |
-| `message` sender == own `hello` peer id                             | own echo, suppressed                                                                    |
-| `send_result` `sent_local`                                          | completed local BLE handoff (`transport_handoff`, `local_transport`)                    |
-| `send_result` `no_link`/`no_radio`/`overflow`/`partial`/`uncertain` | honest transient failure                                                                |
-| `send_result` `too_large`/`invalid`                                 | permanent payload refusal                                                               |
-| `send_result` `queued` only at the deliver budget                   | deferred contract with attempt provenance, terminal fact via `report_delivery_feedback` |
-| `goodbye` `radio_released`                                          | positive evidence of clean radio release                                                |
+| Backend fact                                                                                         | Adapter behavior                                                                        |
+| ---------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------- |
+| `radio_state` `ready`                                                                                | adapter readiness: `healthy` when ready, `degraded` with the backend `reason` when not  |
+| `radio_state` `links` / `neighbors`                                                                  | non-negative counts, alongside the separate `link_ids` list                             |
+| `message` `provenance=live`                                                                          | published inbound with the stable key as native ref                                     |
+| `message` `provenance=gossip`                                                                        | not forwarded by default                                                                |
+| `message` sender == own `hello` peer id                                                              | own echo, suppressed                                                                    |
+| `send_result` `sent_local`                                                                           | completed local BLE handoff (`transport_handoff`, `local_transport`)                    |
+| `send_result` `no_link`/`no_radio`/`overflow`                                                        | transient failure                                                                       |
+| `send_result` `partial`/`uncertain`, or a submitted command with no terminal or queue acknowledgment | unconfirmed handoff, inspect the mesh before replay                                     |
+| `send_result` `too_large`/`invalid`                                                                  | permanent payload refusal                                                               |
+| `send_result` `queued` only at the deliver budget                                                    | deferred contract with attempt provenance, terminal fact via `report_delivery_feedback` |
+| `goodbye` `radio_released`                                                                           | positive evidence of clean radio release                                                |
+
+Delivery requires a MEDRE attempt identity and feedback sink before submission.
 
 The message key's sender and timestamp must agree with the corresponding
 message fields before the adapter uses the key for attribution or deduplication.
