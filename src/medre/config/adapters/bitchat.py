@@ -112,8 +112,11 @@ class BitchatConfig:
         Platform-neutral source label for relay prefixes. Default ``""``
         (no label).
     relay_prefix:
-        Optional relay prefix template prepended to outbound text before
-        byte-budget truncation. Default ``""`` (no prefix).
+        Relay prefix control for outbound text. Unset (``None``, the
+        default) selects the renderer-composed cross-transport attribution
+        (``[{origin_code}] {sender}/{origin_label}: ``). An explicit empty
+        string disables attribution. Any other string is a strict custom
+        template prepended to outbound text before byte-budget truncation.
     identity:
         Optional expected node nickname for operator display. The backend
         reports its own identity on ``hello``; this value never overrides
@@ -133,7 +136,7 @@ class BitchatConfig:
     shutdown_timeout_seconds: float = 5.0
     max_pending_ingress_callbacks: int = 100
     origin_label: str = ""
-    relay_prefix: str = ""
+    relay_prefix: str | None = None
     identity: str | None = None
     node_config: dict[str, object] = field(default_factory=dict)
 
@@ -232,9 +235,10 @@ class BitchatConfig:
 
         if isinstance(self.relay_prefix, bool):
             raise BitchatConfigError("relay_prefix must be a str, got bool")
-        if not isinstance(self.relay_prefix, str):
+        if self.relay_prefix is not None and not isinstance(self.relay_prefix, str):
             raise BitchatConfigError(
-                f"relay_prefix must be a str, got {type(self.relay_prefix).__name__}"
+                f"relay_prefix must be a str or None, "
+                f"got {type(self.relay_prefix).__name__}"
             )
 
         if self.identity is not None:

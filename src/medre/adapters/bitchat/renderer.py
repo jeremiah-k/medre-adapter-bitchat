@@ -8,6 +8,19 @@ The renderer is initialised with a required mapping of adapter IDs to
 like the family renderers. At render time the config for *target_adapter*
 is resolved from this mapping — an unknown target raises :class:`KeyError`.
 
+**Cross-transport sender attribution.** With the default (unset)
+``relay_prefix`` the renderer composes the shared attribution prefix from
+projected source data: foreign sources render
+``[{origin_code}] {sender}/{origin_label}: `` — e.g. ``[MA]
+SamLakes/MatrixRoom: `` — with the ``/{origin_label}`` segment omitted
+when no origin label resolved. The origin code names the ORIGIN transport
+(``MA`` Matrix, ``BC`` bitchat, ``TG`` Telegram, ``DS`` Discord, ``MC``
+MeshCore, ``MT`` Meshtastic, ``LX`` LXMF, ``XM`` XMPP, ``SC`` SimpleX,
+``CM`` Chatmail). Same-transport sources and sources with no projected
+platform render the untagged ``{sender}: ``. An explicitly empty
+``relay_prefix`` disables attribution entirely; any other string is a
+strict custom template.
+
 The backend carries public broadcast text only: one message, one
 ``send_public``. Fragmentation is the backend's job, so the renderer
 truncates within the effective byte budget (the smaller of the rendering
@@ -18,6 +31,7 @@ reported in rendering metadata, never hidden.
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any, Mapping
 
 from medre.adapters.metadata import project_source_fields
@@ -25,6 +39,7 @@ from medre.core.events import CanonicalEvent
 from medre.core.events.text import select_message_body
 from medre.core.rendering.attribution import (
     TRUNCATABLE_RELAY_LABELS,
+    RelayAttribution,
     format_checked_relay_prefix,
     resolve_relay_attribution,
 )
@@ -36,6 +51,55 @@ from medre.adapters.bitchat.protocol import fit_send_text
 
 if TYPE_CHECKING:
     from medre.config.adapters.bitchat import BitchatConfig
+
+
+# Origin codes by source platform. The tag names the ORIGIN transport of
+# a relayed message: ``[MA]`` marks a Matrix source even on a bitchat
+# target.
+_ORIGIN_CODES: dict[str, str] = {
+    "matrix": "MA",
+    "bitchat": "BC",
+    "telegram": "TG",
+    "discord": "DS",
+    "meshcore": "MC",
+    "meshtastic": "MT",
+    "lxmf": "LX",
+    "xmpp": "XM",
+    "simplexchat": "SC",
+    "chatmail": "CM",
+}
+
+
+def _sender_fallback_label(attr: RelayAttribution, event: CanonicalEvent) -> str:
+    """Resolve the most human sender label available, never non-printable."""
+    sender = (
+        attr.source_sender_label
+        or attr.source_sender_short_label
+        or attr.source_sender_id
+        or event.source_transport_id
+        or event.source_adapter
+    )
+    if not sender.isprintable():
+        sender = (
+            attr.source_sender_id or event.source_transport_id or event.source_adapter
+        )
+    return sender
+
+
+def _composed_default_template(attr: RelayAttribution) -> str:
+    """Pick the default attribution template from projected origin data.
+
+    Foreign sources carry the origin-code tag and the ``/{origin_label}``
+    segment when a label resolved; the same transport and unknown origins
+    render the untagged sender.
+    """
+    platform = attr.source_platform
+    code = _ORIGIN_CODES.get(platform) if platform is not None else None
+    if code is None or platform == "bitchat":
+        return "{sender}: "
+    if attr.source_origin_label:
+        return f"[{code}] {{sender}}/{{origin_label}}: "
+    return f"[{code}] {{sender}}: "
 
 
 class BitchatRenderer:
@@ -116,7 +180,7 @@ class BitchatRenderer:
         prefix_vars_missing: tuple[str, ...] = ()
         prefix_vars_unknown: tuple[str, ...] = ()
 
-        if prefix_template:
+        if prefix_template != "":
             src_attr_cfg = self._source_attribution.get(event.source_adapter)
             native_data: dict[str, object] = {}
             if event.metadata and event.metadata.native:
@@ -139,6 +203,10 @@ class BitchatRenderer:
                 source_attribution=ctx.source_attribution,
                 projected_fields=projected,
             )
+            if prefix_template is None:
+                sender = _sender_fallback_label(attr, event)
+                attr = replace(attr, source_sender_label=sender)
+                prefix_template = _composed_default_template(attr)
             prefix_result = format_checked_relay_prefix(
                 prefix_template, attr, truncatable=TRUNCATABLE_RELAY_LABELS
             )
@@ -171,7 +239,7 @@ class BitchatRenderer:
             "truncated": was_truncated,
         }
 
-        if prefix_template:
+        if prefix_template != "":
             metadata["relay_prefix_template"] = prefix_template
             metadata["relay_prefix_rendered"] = rendered_prefix
             metadata["relay_prefix_variables_used"] = prefix_vars_used

@@ -115,6 +115,19 @@ def test_relay_prefix_template_validated() -> None:
     BitchatConfig(adapter_id="b1", relay_prefix="{sender}: ").validate()
 
 
+def test_relay_prefix_default_selects_composed_attribution() -> None:
+    config = BitchatConfig(adapter_id="b1").validate()
+    assert config.relay_prefix is None
+
+
+def test_relay_prefix_accepts_none_and_empty_string() -> None:
+    assert (
+        BitchatConfig(adapter_id="b1", relay_prefix=None).validate().relay_prefix
+        is None
+    )
+    assert BitchatConfig(adapter_id="b1", relay_prefix="").validate().relay_prefix == ""
+
+
 def test_ingress_callback_bound_must_be_positive() -> None:
     with pytest.raises(BitchatConfigError):
         BitchatConfig(adapter_id="b1", max_pending_ingress_callbacks=0).validate()
