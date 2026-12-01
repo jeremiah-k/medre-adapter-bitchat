@@ -1,20 +1,13 @@
 # Development
 
-## Phase gate before adapter code
+## Backend pin
 
-This repository stays a seed until the Witchat workspace qualifies:
-
-- the pinned Witchat revision on Linux (`cargo test --locked --workspace`),
-- the Linux BLE radio in both roles with public text (central first, then
-  peripheral advertisement accepted by a reference client), and
-- the opt-in headless public-mesh interface: live ingress, a send that
-  completes local BLE handoff, honest no-peer/partial states, and bounded
-  shutdown.
-
-Keep radio fixes and the headless interface in Witchat (local branch
-`feat/headless-public-mesh`, pushed to the maintainer's fork only; no
-upstream PRs, issues or comments until a separate maintainer decision).
-Record reference-phone results separately, foreground and background.
+The adapter drives the Witchat headless public-mesh backend as a local
+subprocess. The pinned, tested revision and its reproduction steps live
+in [docs/BACKEND.md](docs/BACKEND.md); report that revision with every
+adapter result that depends on the headless interface. The adapter
+performs no network fetches for the backend — the operator supplies the
+binary path through `backend_command`.
 
 ## Quality gate
 
@@ -27,27 +20,46 @@ Use the committed launcher for formatting and linting:
 
 CI runs the same all-file check. Run `.trunk/trunk upgrade` only for an
 intentional toolchain refresh; review the pin changes, then rerun both
-checks. Tool versions are owned by `.trunk/trunk.yaml`; Python policy will
-be owned by `pyproject.toml` once the package exists. Renovate tracks the
+checks. Tool versions are owned by `.trunk/trunk.yaml`;
+Python policy is owned by `pyproject.toml`. Renovate tracks the
 inline upstream-source annotations on external pins; preserve them when
 editing. Local `.zcode/`, `.core/`, reports and caches stay out of Git.
 
-## When adapter code arrives
+## Tests
 
-Adapter tests run against a MEDRE source checkout and its locked uv
-development environment, like the other adapters in this family:
+Every default test is SDK-free: the real adapter runs against the
+bundled deterministic fake backend subprocess, no Bluetooth and no
+hardware. Use an isolated environment with the released MEDRE version selected
+by the adapter's dependency range:
 
 ```bash
-uv sync --project ../medre --locked --extra dev
-uv run --project ../medre --no-sync medre dev sync --project ../medre --no-sdk bitchat --editable bitchat=.
-uv run --project ../medre --no-sync medre dev test --project ../medre --editable bitchat=. bitchat -- -q
+python -m venv .venv
+. .venv/bin/activate
+python -m pip install -e '.[test]'
+python -m pytest -q
 ```
 
-Adjust `../medre` to the core checkout location. Select native SDK, service,
-soak and hardware tiers explicitly; a local default run is not radio
-qualification. Every runtime change includes its specification, schema and
-test updates in the same change; PR descriptions carry behavior,
-compatibility, validation and release impact.
+To test an in-development Core checkout, install it editable into this same
+environment with `python -m pip install -e ../medre`.
 
-Report the tested Witchat revision with any adapter result that depends on
-the headless interface.
+The `bitchat_real` marker tier spawns the pinned real binary with a
+radio-idle check first; it skips cleanly when the binary is absent or
+the controller is busy and is never required for green:
+
+```bash
+BITCHAT_BACKEND_BIN=/absolute/path/to/witchat python -m pytest -m bitchat_real -v
+```
+
+Select service, soak and hardware tiers explicitly; a local default run
+is not radio qualification. Every runtime change includes its
+specification, schema and test updates in the same change; PR
+descriptions carry behavior, compatibility, validation and release
+impact.
+
+## Adapter maintenance
+
+Packaging and provenance, ownership and imports, offline samples and
+diagnostics, tests, fake smoke sources, coordinated CI, and the adapter
+contract are documented in the core
+[adapter maintenance](https://github.com/jeremiah-k/medre/blob/main/docs/dev/adapter-authoring.md)
+page.

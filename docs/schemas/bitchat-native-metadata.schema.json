@@ -1,0 +1,59 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://medre.dev/schemas/bitchat-native-metadata.schema.json",
+  "title": "MEDRE bitchat Native Metadata",
+  "description": "Versioned bitchat-native metadata stored in CanonicalEvent.metadata.native.data.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["bitchat"],
+  "properties": {
+    "bitchat": {
+      "$ref": "#/$defs/BitchatEvent"
+    }
+  },
+  "$defs": {
+    "BitchatEvent": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema_version",
+        "key",
+        "peer_id",
+        "display_name",
+        "timestamp_ms",
+        "provenance",
+        "verified",
+        "ingress",
+        "hops_left",
+        "channel",
+        "gate"
+      ],
+      "properties": {
+        "schema_version": { "const": 1 },
+        "key": {
+          "type": "string",
+          "description": "The backend's stable public-message key: bitchat.pub.v1:<sender_hex>:<timestamp_ms>:<sha256-of-body>. Used verbatim as the native ref; never re-derived.",
+          "pattern": "^bitchat\\.pub\\.v1:[0-9a-f]+:[0-9]+:[0-9a-f]{64}$"
+        },
+        "peer_id": { "type": "string", "description": "Sender id hex as reported by the backend." },
+        "display_name": { "type": ["string", "null"], "description": "Sender's announced nickname, or a short id when unknown." },
+        "timestamp_ms": { "type": "integer", "minimum": 0 },
+        "provenance": { "enum": ["live", "gossip"], "description": "gossip means the packet or any reassembled fragment carried the backend's replay marker; gossip is not forwarded by default." },
+        "verified": { "type": ["boolean", "null"], "description": "true/false when the authorship check ran against the sender's verified announce; null when the router had no verified peer key." },
+        "ingress": { "type": ["string", "null"], "description": "Link the completing frame arrived on (e.g. 'in:AA')." },
+        "hops_left": { "type": ["integer", "null"], "minimum": 0 },
+        "channel": { "type": "string", "description": "The public mesh room this adapter serves (default '#mesh')." },
+        "gate": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["action", "reason"],
+          "properties": {
+            "action": { "type": "string", "const": "relay" },
+            "reason": { "type": "string", "const": "relay" }
+          },
+          "description": "The ingress gate decision that admitted this message (echo, gossip, empty-text, and malformed-key events are never encoded)."
+        }
+      }
+    }
+  }
+}
