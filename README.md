@@ -61,6 +61,9 @@ for nearby peers to read.
 WAN relay integration, private sessions, files, and generic Nostr are
 out of scope for this adapter.
 
+The renderer rejects empty public text and any send whose byte or frame budget
+would remove the entire body after attribution.
+
 ## Backend
 
 Witchat (MIT, <https://github.com/BarefootJoey/witchat>), pinned and

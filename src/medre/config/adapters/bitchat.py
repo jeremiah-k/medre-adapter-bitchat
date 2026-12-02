@@ -234,7 +234,7 @@ class BitchatConfig:
             )
 
         if isinstance(self.relay_prefix, bool):
-            raise BitchatConfigError("relay_prefix must be a str, got bool")
+            raise BitchatConfigError("relay_prefix must be a str or None, got bool")
         if self.relay_prefix is not None and not isinstance(self.relay_prefix, str):
             raise BitchatConfigError(
                 f"relay_prefix must be a str or None, "
