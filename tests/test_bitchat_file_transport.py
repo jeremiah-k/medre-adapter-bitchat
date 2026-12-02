@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import sys
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -67,3 +68,55 @@ for line in sys.stdin:
         ]
     finally:
         await transport.stop(5)
+
+
+@pytest.mark.asyncio
+async def test_admission_close_fences_a_command_waiting_for_pipe_drain(
+    monkeypatch,
+) -> None:
+    from medre.adapters.bitchat.errors import BitchatSendError
+
+    script = """
+import json, sys
+print(json.dumps(dict(v=1, type="hello", protocol=1, node={"peer_id":"aa"*8})), flush=True)
+print(json.dumps(dict(v=1, type="radio_state", ready=True)), flush=True)
+for line in sys.stdin:
+    assert json.loads(line)["type"] == "shutdown"
+    print(json.dumps(dict(v=1, type="goodbye", reason="requested", radio_released=True, os_held_links=[])), flush=True)
+    break
+"""
+    transport = BitchatSubprocessTransport(
+        command=[sys.executable, "-c", script],
+        logger=logging.getLogger(__name__),
+        on_message=lambda event: None,
+    )
+    await transport.start(5)
+    stdin = transport._running_stdin()
+    original_drain = stdin.drain
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def paused_drain():
+        entered.set()
+        await release.wait()
+        await original_drain()
+
+    monkeypatch.setattr(stdin, "drain", paused_drain)
+    grant = AsyncMock()
+    send = asyncio.create_task(
+        transport.send_public("not admitted", before_submit=grant)
+    )
+    try:
+        await asyncio.wait_for(entered.wait(), 5)
+        transport.close_admission()
+        release.set()
+        with pytest.raises(BitchatSendError, match="not running") as refused:
+            await send
+        assert refused.value.transient
+        grant.assert_not_awaited()
+        assert not transport._pending
+    finally:
+        release.set()
+        await asyncio.gather(send, return_exceptions=True)
+        monkeypatch.setattr(stdin, "drain", original_drain)
+        await transport.stop(5)
+    assert transport.returncode == 0

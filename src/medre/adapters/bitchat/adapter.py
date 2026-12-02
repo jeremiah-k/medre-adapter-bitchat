@@ -444,6 +444,8 @@ class BitchatAdapter(AdapterContract):
                 and self._feedback_journal is None
             ):
                 return
+            if self._transport is not None:
+                self._transport.close_admission()
             self._stop_task = asyncio.create_task(
                 self._stop_backend(max(0.0, timeout)), name="bitchat-adapter-stop"
             )
@@ -875,7 +877,11 @@ class BitchatAdapter(AdapterContract):
             submit = (
                 await self._file_submission(transport, result, payload)
                 if is_file
-                else partial(transport.send_public, cast(str, text))
+                else partial(
+                    transport.send_public,
+                    cast(str, text),
+                    before_submit=result.before_native_send,
+                )
             )
             handoff = await self._send_public(
                 transport, result, submit, channel, provenance, feedback_sink, journal
@@ -896,19 +902,22 @@ class BitchatAdapter(AdapterContract):
         feedback_sink: Callable[[DeliveryFeedback], Awaitable[str | None]],
         journal: TerminalFeedbackJournal | None,
     ) -> AdapterHandoffResult:
-        if result.before_native_send is not None:
-            await result.before_native_send()
+        # Attachment loading may suspend across a lifecycle change. The
+        # transport owns authorization and admission after pipe backpressure.
+        self._require_send_owner(transport)
 
-        self._sends_submitted += 1
         loop = asyncio.get_running_loop()
         deadline = loop.time() + self._config.send_result_timeout_seconds
+        submission_budget = asyncio.timeout_at(deadline)
         try:
-            async with asyncio.timeout_at(deadline):
+            async with submission_budget:
                 request_id = await submit()
         except TimeoutError as exc:
+            if not submission_budget.expired():
+                raise
             self._sends_failed += 1
             raise AdapterSendError(
-                "backend command pipe did not drain before the send deadline",
+                "backend command was not submitted before the send deadline",
                 transient=True,
             ) from exc
         except BitchatSendError as exc:
@@ -917,6 +926,7 @@ class BitchatAdapter(AdapterContract):
                 raise AdapterSendError(str(exc), transient=True) from exc
             raise AdapterPermanentError(str(exc)) from exc
 
+        self._sends_submitted += 1
         try:
             send_result = await transport.wait_send(
                 request_id, max(0.0, deadline - loop.time())
@@ -956,6 +966,15 @@ class BitchatAdapter(AdapterContract):
             raise AdapterPermanentError(str(exc)) from exc
 
         return self._map_terminal_result(send_result, channel)
+
+    def _require_send_owner(self, transport: BitchatSubprocessTransport) -> None:
+        if (
+            self._transport is not transport
+            or not self._started
+            or self._stop_task is not None
+            or not transport.running
+        ):
+            raise AdapterSendError("bitchat backend lifecycle changed", transient=True)
 
     async def _file_submission(
         self,
@@ -1003,6 +1022,7 @@ class BitchatAdapter(AdapterContract):
             filename=filename,
             mime_type=mime_type,
             data=stored.data,
+            before_submit=result.before_native_send,
         )
 
     def _map_terminal_result(

@@ -13,8 +13,9 @@ Ownership and bounds
   stops with a failing exit status when its 128-line stdout backlog
   fills, so the transport never lets that backlog grow.
 - The backend applies backpressure itself (32-line command backlog); the
-  writer awaits ``drain()`` after every command so a saturated backend
-  pushes back through the pipe instead of growing unbounded queues.
+  writer drains previously buffered bytes before admitting a command, so
+  backpressure remains bounded without confusing a submitted command with
+  a pre-submission timeout.
 - Every in-flight send is one pending entry keyed by a unique
   ``request_id``. A terminal result resolves the waiter; results that
   arrive after the waiter stopped waiting are reported through the
@@ -33,7 +34,7 @@ import asyncio
 import logging
 import signal
 from dataclasses import dataclass
-from typing import Callable
+from typing import Awaitable, Callable
 
 from medre.adapters.bitchat import protocol
 from medre.adapters.bitchat.errors import (
@@ -133,6 +134,7 @@ class BitchatSubprocessTransport:
         self._stdin_lock = asyncio.Lock()
         self._protocol_error_count: int = 0
         self._started: bool = False
+        self._admission_closed = False
         self._stop_task: asyncio.Task[None] | None = None
         self._reader_ended = False
 
@@ -164,6 +166,7 @@ class BitchatSubprocessTransport:
         """Whether the backend process is alive and the reader is active."""
         return (
             self._started
+            and not self._admission_closed
             and self._stop_task is None
             and not self._goodbye_event.is_set()
         )
@@ -261,8 +264,13 @@ class BitchatSubprocessTransport:
         )
         self._started = True
 
+    def close_admission(self) -> None:
+        """Fence new commands before asynchronous process cleanup begins."""
+        self._admission_closed = True
+
     async def stop(self, shutdown_timeout: float) -> None:
         """Own one shutdown and keep draining stdout until the child exits."""
+        self.close_admission()
         self._message_dispatch.set()
         if self._stop_task is None and self._spawn_task is not None:
             self._stop_task = asyncio.create_task(
@@ -373,7 +381,9 @@ class BitchatSubprocessTransport:
 
     # -- Commands -----------------------------------------------------------
 
-    async def send_public(self, text: str) -> str:
+    async def send_public(
+        self, text: str, *, before_submit: Callable[[], Awaitable[None]] | None = None
+    ) -> str:
         """Submit one ``send_public`` request and return its ``request_id``.
 
         The caller awaits the terminal result through :meth:`wait_send`.
@@ -383,11 +393,17 @@ class BitchatSubprocessTransport:
         wire.
         """
         return await self._submit(
-            lambda request_id: protocol.encode_send_public(request_id, text)
+            lambda request_id: protocol.encode_send_public(request_id, text),
+            before_submit=before_submit,
         )
 
     async def send_public_file(
-        self, *, filename: str | None, mime_type: str, data: bytes
+        self,
+        *,
+        filename: str | None,
+        mime_type: str,
+        data: bytes,
+        before_submit: Callable[[], Awaitable[None]] | None = None,
     ) -> str:
         """Send bytes using the backend's advertised public file support."""
         limit = self._hello.public_file_max_bytes if self._hello is not None else None
@@ -399,10 +415,17 @@ class BitchatSubprocessTransport:
             lambda request_id: protocol.encode_send_public_file(
                 request_id, filename=filename, mime_type=mime_type, data=data
             ),
+            before_submit=before_submit,
             file=True,
         )
 
-    async def _submit(self, encode: Callable[[str], str], *, file: bool = False) -> str:
+    async def _submit(
+        self,
+        encode: Callable[[str], str],
+        *,
+        before_submit: Callable[[], Awaitable[None]] | None,
+        file: bool = False,
+    ) -> str:
         async with self._stdin_lock:
             stdin = self._running_stdin()
             request_id = protocol.new_send_request_id()
@@ -414,22 +437,26 @@ class BitchatSubprocessTransport:
             # returns, only the backend's protocol can resolve this send.
             try:
                 await stdin.drain()
+            except OSError as exc:
+                raise BitchatSendError(
+                    "backend stdin refused the send", transient=True
+                ) from exc
+            stdin = self._running_stdin()
+            if before_submit is not None:
+                await before_submit()
                 stdin = self._running_stdin()
-                future: asyncio.Future[SendResult] = (
-                    asyncio.get_running_loop().create_future()
-                )
-                self._pending[request_id] = _PendingSend(request_id, future, file=file)
+
+            future: asyncio.Future[SendResult] = (
+                asyncio.get_running_loop().create_future()
+            )
+            self._pending[request_id] = _PendingSend(request_id, future, file=file)
+            try:
                 stdin.write((line + "\n").encode("utf-8"))
             except OSError as exc:
-                submitted = request_id in self._pending
                 self.forget_send(request_id)
                 raise BitchatSendError(
-                    (
-                        "backend stdin failed; inspect the mesh before replay"
-                        if submitted
-                        else "backend stdin refused the send"
-                    ),
-                    transient=not submitted,
+                    "backend stdin failed; inspect the mesh before replay",
+                    transient=False,
                 ) from exc
             return request_id
 
