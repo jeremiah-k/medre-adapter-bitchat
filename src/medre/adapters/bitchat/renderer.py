@@ -127,6 +127,7 @@ class BitchatRenderer:
             raise ValueError("Bitchat wire text requires a nonempty body")
 
         prefix_template = adapter_config.relay_prefix
+        resolved_prefix_template = ""
         rendered_prefix = ""
         prefix_formatting_error: str | None = None
         prefix_vars_used: tuple[str, ...] = ()
@@ -164,6 +165,7 @@ class BitchatRenderer:
                 prefix_result = format_checked_relay_prefix(
                     prefix_template, attr, truncatable=TRUNCATABLE_RELAY_LABELS
                 )
+            resolved_prefix_template = prefix_result.template_used
             rendered_prefix = prefix_result.rendered_prefix
             prefix_formatting_error = prefix_result.formatting_error
             prefix_vars_used = prefix_result.variables_used
@@ -195,8 +197,8 @@ class BitchatRenderer:
             "truncated": was_truncated,
         }
 
-        if prefix_template != "" and prefix_result.template_used:
-            metadata["relay_prefix_template"] = prefix_result.template_used
+        if resolved_prefix_template:
+            metadata["relay_prefix_template"] = resolved_prefix_template
             metadata["relay_prefix_rendered"] = rendered_prefix
             metadata["relay_prefix_variables_used"] = prefix_vars_used
             metadata["relay_prefix_missing_variables"] = prefix_vars_missing
