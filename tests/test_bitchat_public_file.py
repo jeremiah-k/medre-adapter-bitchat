@@ -162,3 +162,14 @@ async def test_gossip_files_do_not_enter_durable_admission(make_adapter_context)
         assert isinstance(frame, FileEvent)
         assert adapter._schedule_message(frame) is None
         admit.assert_not_awaited()
+
+
+def test_maximum_file_fits_stdout_contract():
+    from medre.adapters.bitchat.limits import MAX_STDOUT_LINE_BYTES, PUBLIC_FILE_BYTES
+
+    data = b"x" * PUBLIC_FILE_BYTES
+    line = json.dumps(_file_frame(data_b64=base64.b64encode(data).decode())) + "\n"
+    assert len(line.encode()) <= MAX_STDOUT_LINE_BYTES
+    frame = parse_line(line)
+    assert isinstance(frame, FileEvent)
+    assert frame.data == data

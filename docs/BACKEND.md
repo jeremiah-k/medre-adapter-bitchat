@@ -45,7 +45,8 @@ A backend built with the headless public-file extension accepts
 advertises the supported byte ceiling. Enable MEDRE's `attachments.enabled`
 to retain and deliver content. The public mesh can carry signed files up to
 the advertised bound when a link can complete the full transfer. Check the
-recipient independently if receiver evidence matters.
+recipient independently if receiver evidence matters. The first hello fixes
+the node identity and file limit for the lifetime of the backend process.
 
 The adapter admits file metadata and bytes together through core. Rendered
 work contains a reference that is usable only for the owning event. A

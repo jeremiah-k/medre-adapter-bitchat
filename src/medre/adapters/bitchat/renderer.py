@@ -128,6 +128,10 @@ class BitchatRenderer:
         if is_fallback:
             from medre.core.rendering.relations import compose_relation_text
 
+            if not text and event.event_kind == EventKind.MESSAGE_FILE:
+                descriptor = attachment_descriptor_from_event_payload(event.payload)
+                filename = descriptor.filename if descriptor is not None else None
+                text = f"[Attachment: {filename}]" if filename else "[Attachment]"
             text = compose_relation_text(event, text)
 
         if not text:

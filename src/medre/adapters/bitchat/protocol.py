@@ -262,7 +262,7 @@ def encode_send_public_file(
     request_id: str, *, filename: str | None, mime_type: str, data: bytes
 ) -> str:
     """Encode one bounded, self-contained file command."""
-    _validate_file_metadata(filename, mime_type)
+    validate_file_metadata(filename, mime_type)
     if not data or len(data) > PUBLIC_FILE_BYTES:
         raise BitchatProtocolError("public file bytes are outside the supported range")
     line = _encode(
@@ -507,7 +507,7 @@ def _parse_send_result(raw: dict[str, Any]) -> SendResult:
     )
 
 
-def _validate_file_metadata(
+def validate_file_metadata(
     filename: object, mime_type: object
 ) -> tuple[str | None, str]:
     if filename is not None:
@@ -556,7 +556,7 @@ def _parse_file(raw: dict[str, Any]) -> FileEvent:
     kind = raw.get("kind")
     if kind not in ("image", "audio", "file"):
         raise BitchatProtocolError("file kind is unsupported")
-    filename, mime_type = _validate_file_metadata(
+    filename, mime_type = validate_file_metadata(
         raw.get("filename"), raw.get("mime_type")
     )
     encoded = raw.get("data_b64")

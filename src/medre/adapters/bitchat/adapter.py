@@ -241,7 +241,12 @@ class BitchatAdapter(AdapterContract):
         )
 
     def _public_file_limit(self) -> int | None:
-        hello = self._transport.hello if self._transport is not None else None
+        transport = self._transport
+        hello = (
+            transport.hello
+            if self._started and transport is not None and transport.running
+            else None
+        )
         return hello.public_file_max_bytes if isinstance(hello, HelloInfo) else None
 
     async def health_check(self) -> AdapterInfo:

@@ -59,7 +59,9 @@ import threading
 import time
 from typing import Any
 
+from medre.adapters.bitchat.errors import BitchatProtocolError
 from medre.adapters.bitchat.limits import MAX_FILE_STDIN_LINE_BYTES, PUBLIC_FILE_BYTES
+from medre.adapters.bitchat.protocol import validate_file_metadata
 
 PROTOCOL_VERSION = 1
 PUBLIC_BODY_BYTES = 32768
@@ -275,6 +277,18 @@ class FakeBackend:
             # leaves the original request active.
             self.emit_error("request_id_in_use", request_id=request_id)
             return
+        if file:
+            try:
+                validate_file_metadata(raw.get("filename"), raw.get("mime_type"))
+            except BitchatProtocolError:
+                self.emit(
+                    {
+                        "type": "send_result",
+                        "request_id": request_id,
+                        "state": "invalid",
+                    }
+                )
+                return
         text = raw.get("data_b64" if file else "text")
         if not isinstance(text, str):
             self.emit_error("invalid_text", request_id=request_id)

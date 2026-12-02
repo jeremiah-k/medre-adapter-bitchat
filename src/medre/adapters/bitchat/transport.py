@@ -549,7 +549,7 @@ class BitchatSubprocessTransport:
                 except BitchatProtocolError as exc:
                     self._record_protocol_error(str(exc))
                     continue
-                if isinstance(frame, MessageEvent):
+                if isinstance(frame, (MessageEvent, FileEvent)):
                     if (
                         not self._hello_event.is_set()
                         or not self._radio_state_event.is_set()
@@ -578,6 +578,9 @@ class BitchatSubprocessTransport:
 
     def _dispatch(self, frame: ParsedBackendFrame) -> None:
         if isinstance(frame, HelloInfo):
+            if self._hello is not None:
+                self._record_protocol_error("duplicate backend hello")
+                return
             self._hello = frame
             self._hello_event.set()
             if self._on_hello is not None:
