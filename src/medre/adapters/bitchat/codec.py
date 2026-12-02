@@ -17,6 +17,7 @@ from datetime import datetime, timezone
 from typing import Callable
 
 from medre.core.contracts.adapter import AdapterCodec
+from medre.core.events.attachments import ATTACHMENT_PAYLOAD_KEY, AttachmentDescriptor
 from medre.core.events.canonical import CanonicalEvent, NativeRef
 from medre.core.events.kinds import EventKind
 from medre.core.events.metadata import EventMetadata, NativeMetadata
@@ -57,6 +58,7 @@ class BitchatCodec(AdapterCodec):
         native_event: MessageEvent | FileEvent,
         *,
         own_peer_id: str | None = None,
+        file_retention_enabled: bool = True,
     ) -> CanonicalEvent:
         """Convert one backend message event into a canonical event.
 
@@ -70,6 +72,9 @@ class BitchatCodec(AdapterCodec):
             The node identity reported on ``hello``. When it matches the
             message sender the decode is refused — an echo must never be
             encoded even if a caller bypassed the gate.
+        file_retention_enabled:
+            Whether a file descriptor accompanies bytes at admission. When
+            retention is disabled the descriptor records policy refusal.
 
         Returns
         -------
@@ -86,7 +91,7 @@ class BitchatCodec(AdapterCodec):
         """
         if not isinstance(native_event, (MessageEvent, FileEvent)):
             raise BitchatCodecError(
-                f"bitchat codec accepts MessageEvent only, got "
+                f"bitchat codec accepts public message or file events, got "
                 f"{type(native_event).__name__}"
             )
         if native_event.provenance != PROVENANCE_LIVE:
@@ -100,13 +105,26 @@ class BitchatCodec(AdapterCodec):
                 )
             key_matches = file_key_matches
             kind = EventKind.MESSAGE_FILE
-            body = ""
+            descriptor = AttachmentDescriptor(
+                kind=native_event.kind,
+                filename=native_event.filename,
+                mime_type=native_event.mime_type,
+                size_bytes=len(native_event.data),
+            )
+            payload: dict[str, object] = {
+                "body": "",
+                ATTACHMENT_PAYLOAD_KEY: (
+                    descriptor.to_declared_payload()
+                    if file_retention_enabled
+                    else descriptor.with_unavailable("policy_disabled").to_payload()
+                ),
+            }
         else:
             if not native_event.text:
                 raise BitchatCodecError("bitchat codec accepts only nonempty text")
             key_matches = message_key_matches
             kind = EventKind.MESSAGE_CREATED
-            body = native_event.text
+            payload = {"body": native_event.text}
         if not key_matches(
             native_event.key, native_event.peer_id, native_event.timestamp_ms
         ):
@@ -145,7 +163,7 @@ class BitchatCodec(AdapterCodec):
             parent_event_id=None,
             lineage=(),
             relations=(),
-            payload={"body": body},
+            payload=payload,
             metadata=EventMetadata(native=native_meta),
             source_native_ref=source_native_ref,
         )

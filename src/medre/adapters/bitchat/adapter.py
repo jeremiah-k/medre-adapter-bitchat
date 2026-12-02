@@ -1,8 +1,8 @@
 """bitchat transport adapter for the MEDRE framework.
 
 :class:`BitchatAdapter` owns one Witchat headless backend subprocess and
-bridges public mesh text between the backend and the MEDRE canonical
-event stream.
+bridges public mesh text and opt-in files between the backend and the
+MEDRE canonical event stream.
 
 Contract mapping (backend fact → adapter behavior)
 --------------------------------------------------
@@ -82,15 +82,12 @@ from medre.core.contracts.delivery import (
     DeferredHandoffFailed,
     DeliveryFeedback,
 )
-from medre.core.events.attachments import AttachmentDescriptor
-from medre.core.events.canonical import CanonicalEvent
 from medre.core.ingress import InboundAttachmentContent
 from medre.core.ingress.content import (
     AttachmentContentUnavailableError,
     AttachmentTransferPermitTimeoutError,
 )
 from medre.core.rendering.renderer import RenderingResult
-from msgspec import structs
 
 try:  # Optional core seam — absent on older medre cores.
     from medre.core.contracts.adapter import ProducerPressureReport
@@ -638,9 +635,14 @@ class BitchatAdapter(AdapterContract):
         ``publish_inbound`` returns the identity is durable and the key
         stays committed.
         """
-        canonical: CanonicalEvent | None = None
+        attachments = self.ctx.attachments if self.ctx is not None else None
+        retain_file = attachments is not None and attachments.policy.enabled
         try:
-            canonical = self._codec.decode(event, own_peer_id=self._gate.own_peer_id)
+            canonical = self._codec.decode(
+                event,
+                own_peer_id=self._gate.own_peer_id,
+                file_retention_enabled=retain_file,
+            )
         except Exception:
             if self.ctx is not None:
                 self.ctx.logger.exception(
@@ -651,7 +653,10 @@ class BitchatAdapter(AdapterContract):
             return
         try:
             if isinstance(event, FileEvent):
-                await self._admit_file(canonical, event)
+                content = (
+                    InboundAttachmentContent(data=event.data) if retain_file else None
+                )
+                await self.admit_inbound(canonical, "live", attachment=content)
             else:
                 await self.publish_inbound(canonical)
         except asyncio.CancelledError:
@@ -666,30 +671,6 @@ class BitchatAdapter(AdapterContract):
             self._release_dedup_key(event.key, token)
             return
         self._finish_publication(event.key, token)
-
-    async def _admit_file(self, canonical: CanonicalEvent, event: FileEvent) -> None:
-        ctx = self.ctx
-        if ctx is None or ctx.admit_inbound is None:
-            raise RuntimeError("bitchat file ingress requires durable admission")
-        descriptor = AttachmentDescriptor(
-            kind=event.kind,
-            filename=event.filename,
-            mime_type=event.mime_type,
-            size_bytes=len(event.data),
-        )
-        if ctx.attachments is None or not ctx.attachments.policy.enabled:
-            payload = descriptor.with_unavailable("policy_disabled").to_payload()
-            content = None
-        else:
-            payload = descriptor.to_declared_payload()
-            content = InboundAttachmentContent(data=event.data)
-        await self.admit_inbound(
-            structs.replace(
-                canonical, payload={**canonical.payload, "attachment": payload}
-            ),
-            "live",
-            attachment=content,
-        )
 
     # -- Bounded admission --------------------------------------------------
 
