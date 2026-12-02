@@ -23,8 +23,8 @@ from medre.core.events.metadata import EventMetadata, NativeMetadata
 
 from medre.adapters.bitchat.errors import BitchatCodecError
 from medre.adapters.bitchat.event_shape import build_bitchat_native_metadata
-from medre.adapters.bitchat.identity import message_key_matches
-from medre.adapters.bitchat.protocol import PROVENANCE_LIVE, MessageEvent
+from medre.adapters.bitchat.identity import file_key_matches, message_key_matches
+from medre.adapters.bitchat.protocol import PROVENANCE_LIVE, FileEvent, MessageEvent
 
 
 class BitchatCodec(AdapterCodec):
@@ -54,7 +54,7 @@ class BitchatCodec(AdapterCodec):
 
     def decode(
         self,
-        native_event: MessageEvent,
+        native_event: MessageEvent | FileEvent,
         *,
         own_peer_id: str | None = None,
     ) -> CanonicalEvent:
@@ -84,16 +84,30 @@ class BitchatCodec(AdapterCodec):
             own echo, or carries a key that violates the stable-key
             shape.
         """
-        if not isinstance(native_event, MessageEvent):
+        if not isinstance(native_event, (MessageEvent, FileEvent)):
             raise BitchatCodecError(
                 f"bitchat codec accepts MessageEvent only, got "
                 f"{type(native_event).__name__}"
             )
-        if native_event.provenance != PROVENANCE_LIVE or not native_event.text:
-            raise BitchatCodecError("bitchat codec accepts only live, nonempty text")
+        if native_event.provenance != PROVENANCE_LIVE:
+            raise BitchatCodecError("bitchat codec accepts only live public events")
         if own_peer_id is not None and native_event.peer_id == own_peer_id:
             raise BitchatCodecError("the node's own echo is never encoded")
-        if not message_key_matches(
+        if isinstance(native_event, FileEvent):
+            if not native_event.verified or not native_event.data:
+                raise BitchatCodecError(
+                    "bitchat file requires verified, nonempty content"
+                )
+            key_matches = file_key_matches
+            kind = EventKind.MESSAGE_FILE
+            body = ""
+        else:
+            if not native_event.text:
+                raise BitchatCodecError("bitchat codec accepts only nonempty text")
+            key_matches = message_key_matches
+            kind = EventKind.MESSAGE_CREATED
+            body = native_event.text
+        if not key_matches(
             native_event.key, native_event.peer_id, native_event.timestamp_ms
         ):
             raise BitchatCodecError(
@@ -122,7 +136,7 @@ class BitchatCodec(AdapterCodec):
 
         return CanonicalEvent(
             event_id=str(uuid.uuid4()),
-            event_kind=EventKind.MESSAGE_CREATED,
+            event_kind=kind,
             schema_version=1,
             timestamp=self._clock(),
             source_adapter=self._adapter_id,
@@ -131,7 +145,7 @@ class BitchatCodec(AdapterCodec):
             parent_event_id=None,
             lineage=(),
             relations=(),
-            payload={"body": native_event.text},
+            payload={"body": body},
             metadata=EventMetadata(native=native_meta),
             source_native_ref=source_native_ref,
         )

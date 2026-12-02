@@ -63,8 +63,9 @@ import logging
 import time as _time
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable
+from dataclasses import replace
 from functools import partial
-from typing import Any
+from typing import Any, cast
 
 from medre.core.contracts.adapter import (
     AdapterCapabilities,
@@ -81,8 +82,15 @@ from medre.core.contracts.delivery import (
     DeferredHandoffFailed,
     DeliveryFeedback,
 )
+from medre.core.events.attachments import AttachmentDescriptor
 from medre.core.events.canonical import CanonicalEvent
+from medre.core.ingress import InboundAttachmentContent
+from medre.core.ingress.content import (
+    AttachmentContentUnavailableError,
+    AttachmentTransferPermitTimeoutError,
+)
 from medre.core.rendering.renderer import RenderingResult
+from msgspec import structs
 
 try:  # Optional core seam — absent on older medre cores.
     from medre.core.contracts.adapter import ProducerPressureReport
@@ -107,6 +115,7 @@ from medre.adapters.bitchat.packet_classifier import (
     BitchatMessageGate,
 )
 from medre.adapters.bitchat.protocol import (
+    FileEvent,
     HelloInfo,
     MessageEvent,
     RadioState,
@@ -139,6 +148,7 @@ _BITCHAT_CAPABILITIES = AdapterCapabilities(
     max_text_bytes=PUBLIC_TEXT_BYTES,
     max_text_chars=None,
 )
+_BITCHAT_FILE_CAPABILITIES = replace(_BITCHAT_CAPABILITIES, attachments=True)
 
 # Maximum entries in the inbound dedup OrderedDict (LRU eviction). The
 # backend keeps 4096 recent keys; the adapter LRU is a smaller honest
@@ -224,7 +234,15 @@ class BitchatAdapter(AdapterContract):
     @property
     def _capabilities(self) -> AdapterCapabilities:
         """Report the honest public-broadcast capability set."""
-        return _BITCHAT_CAPABILITIES
+        return (
+            _BITCHAT_FILE_CAPABILITIES
+            if self._public_file_limit()
+            else _BITCHAT_CAPABILITIES
+        )
+
+    def _public_file_limit(self) -> int | None:
+        hello = self._transport.hello if self._transport is not None else None
+        return hello.public_file_max_bytes if isinstance(hello, HelloInfo) else None
 
     async def health_check(self) -> AdapterInfo:
         """Return a snapshot of the adapter's current radio-backed health.
@@ -529,10 +547,12 @@ class BitchatAdapter(AdapterContract):
                 detail,
             )
 
-    def _on_message(self, event: MessageEvent) -> None:
+    def _on_message(self, event: MessageEvent | FileEvent) -> None:
         self._schedule_message(event)
 
-    def _schedule_message(self, event: MessageEvent) -> asyncio.Task[None] | None:
+    def _schedule_message(
+        self, event: MessageEvent | FileEvent
+    ) -> asyncio.Task[None] | None:
         """Admit and schedule one backend or simulated message.
 
         Gates by provenance, own-echo, and body shape; dedups by the
@@ -601,7 +621,9 @@ class BitchatAdapter(AdapterContract):
         self._report_producer_pressure("scheduled")
         return task
 
-    async def _publish_message(self, event: MessageEvent, token: object) -> None:
+    async def _publish_message(
+        self, event: MessageEvent | FileEvent, token: object
+    ) -> None:
         """Decode and publish one relay-classified message.
 
         A publish failure releases the provisional dedup reservation so a
@@ -621,7 +643,10 @@ class BitchatAdapter(AdapterContract):
             self._release_dedup_key(event.key, token)
             return
         try:
-            await self.publish_inbound(canonical)
+            if isinstance(event, FileEvent):
+                await self._admit_file(canonical, event)
+            else:
+                await self.publish_inbound(canonical)
         except asyncio.CancelledError:
             self._release_dedup_key(event.key, token)
             raise
@@ -634,6 +659,30 @@ class BitchatAdapter(AdapterContract):
             self._release_dedup_key(event.key, token)
             return
         self._finish_publication(event.key, token)
+
+    async def _admit_file(self, canonical: CanonicalEvent, event: FileEvent) -> None:
+        ctx = self.ctx
+        if ctx is None or ctx.admit_inbound is None:
+            raise RuntimeError("bitchat file ingress requires durable admission")
+        descriptor = AttachmentDescriptor(
+            kind=event.kind,
+            filename=event.filename,
+            mime_type=event.mime_type,
+            size_bytes=len(event.data),
+        )
+        if ctx.attachments is None or not ctx.attachments.policy.enabled:
+            payload = descriptor.with_unavailable("policy_disabled").to_payload()
+            content = None
+        else:
+            payload = descriptor.to_declared_payload()
+            content = InboundAttachmentContent(data=event.data)
+        await self.admit_inbound(
+            structs.replace(
+                canonical, payload={**canonical.payload, "attachment": payload}
+            ),
+            "live",
+            attachment=content,
+        )
 
     # -- Bounded admission --------------------------------------------------
 
@@ -720,12 +769,12 @@ class BitchatAdapter(AdapterContract):
     # -- Outbound delivery --------------------------------------------------
 
     async def deliver(self, result: RenderingResult) -> AdapterHandoffResult:
-        """Deliver one rendered payload through ``send_public``.
+        """Deliver one rendered text or file operation through the backend.
 
         The *result.payload* is expected to be a bitchat-ready content
         dict already rendered by
         :class:`~medre.adapters.bitchat.renderer.BitchatRenderer`
-        (``{"text": ..., "channel": ...}``).
+        and bound to the exact destination and attempt.
 
         Before submission, require immutable attempt provenance and an
         installed delivery-feedback sink. Within the send budget,
@@ -763,8 +812,9 @@ class BitchatAdapter(AdapterContract):
         payload = result.payload
         if not isinstance(payload, dict):
             raise AdapterPermanentError("bitchat rendered content must be a dict")
+        is_file = payload.get("op") == "send_public_file"
         text = payload.get("text")
-        if not isinstance(text, str):
+        if not is_file and not isinstance(text, str):
             raise AdapterPermanentError("bitchat rendered text must be a string")
         channel = payload.get("channel")
         if channel is None:
@@ -781,9 +831,8 @@ class BitchatAdapter(AdapterContract):
 
         # Core-bound delivery carries durable attempt provenance; validate
         # the binding so deferred completion can never finalize against a
-        # foreign target. (The one-use ``before_native_send`` grant is a
-        # radio-plan dispatch concern; bitchat public text is one
-        # ``send_public`` per message and does not implement radio plans.)
+        # foreign target. The backend owns fragmentation and reports
+        # evidence for the whole operation through one request.
         transport = self._transport
         if transport is None or not self._started or not transport.running:
             raise AdapterSendError("bitchat backend is not running", transient=True)
@@ -818,8 +867,13 @@ class BitchatAdapter(AdapterContract):
             )
         defer = False
         try:
+            submit = (
+                await self._file_submission(transport, result, payload)
+                if is_file
+                else partial(transport.send_public, cast(str, text))
+            )
             handoff = await self._send_public(
-                transport, result, text, channel, provenance, feedback_sink, journal
+                transport, result, submit, channel, provenance, feedback_sink, journal
             )
             defer = handoff.disposition == "deferred"
             return handoff
@@ -831,7 +885,7 @@ class BitchatAdapter(AdapterContract):
         self,
         transport: BitchatSubprocessTransport,
         result: RenderingResult,
-        text: str,
+        submit: Callable[[], Awaitable[str]],
         channel: str,
         provenance: DeliveryAttemptProvenance,
         feedback_sink: Callable[[DeliveryFeedback], Awaitable[str | None]],
@@ -845,7 +899,7 @@ class BitchatAdapter(AdapterContract):
         deadline = loop.time() + self._config.send_result_timeout_seconds
         try:
             async with asyncio.timeout_at(deadline):
-                request_id = await transport.send_public(text)
+                request_id = await submit()
         except TimeoutError as exc:
             self._sends_failed += 1
             raise AdapterSendError(
@@ -897,6 +951,54 @@ class BitchatAdapter(AdapterContract):
             raise AdapterPermanentError(str(exc)) from exc
 
         return self._map_terminal_result(send_result, channel)
+
+    async def _file_submission(
+        self,
+        transport: BitchatSubprocessTransport,
+        result: RenderingResult,
+        payload: dict[str, Any],
+    ) -> Callable[[], Awaitable[str]]:
+        limit = self._public_file_limit()
+        if limit is None:
+            raise AdapterPermanentError("bitchat backend has no public file support")
+        seam = self.ctx.attachments if self.ctx is not None else None
+        if seam is None or not seam.policy.enabled:
+            raise AdapterPermanentError("attachment_unavailable:policy_disabled")
+        content_ref, size = payload.get("content_ref"), payload.get("size_bytes")
+        filename, mime_type = payload.get("filename"), payload.get("mime_type")
+        if not isinstance(content_ref, str) or type(size) is not int or size <= 0:
+            raise AdapterPermanentError(
+                "bitchat requires a retained nonempty attachment"
+            )
+        if (filename is not None and not isinstance(filename, str)) or not isinstance(
+            mime_type, str
+        ):
+            raise AdapterPermanentError("bitchat attachment metadata is invalid")
+        bound = min(limit, seam.policy.max_attachment_bytes)
+        if size > bound:
+            raise AdapterPermanentError(
+                "bitchat file exceeds the attachment byte limit"
+            )
+        try:
+            async with seam.permits.acquire():
+                async with asyncio.timeout(seam.policy.transfer_timeout_seconds):
+                    stored = await seam.content.load_for_event(
+                        result.event_id, content_ref
+                    )
+        except AttachmentContentUnavailableError as exc:
+            raise AdapterPermanentError(f"attachment_unavailable:{exc.reason}") from exc
+        except (AttachmentTransferPermitTimeoutError, TimeoutError) as exc:
+            raise AdapterSendError(
+                "bitchat attachment content read timed out", transient=True
+            ) from exc
+        if stored.size_bytes != size or len(stored.data) != size:
+            raise AdapterPermanentError("attachment_unavailable:integrity_failed")
+        return partial(
+            transport.send_public_file,
+            filename=filename,
+            mime_type=mime_type,
+            data=stored.data,
+        )
 
     def _map_terminal_result(
         self, send_result: SendResult, channel: str
