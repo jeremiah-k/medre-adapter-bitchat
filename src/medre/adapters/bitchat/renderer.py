@@ -123,6 +123,9 @@ class BitchatRenderer:
 
             text = compose_relation_text(event, text)
 
+        if not text:
+            raise ValueError("Bitchat wire text requires a nonempty body")
+
         prefix_template = adapter_config.relay_prefix
         rendered_prefix = ""
         prefix_formatting_error: str | None = None
@@ -172,6 +175,8 @@ class BitchatRenderer:
 
         body, _, original_bytes, _ = truncate_text_bytes(text, max_text_bytes)
         truncated_text = fit_send_text(body)
+        if len(truncated_text) <= len(rendered_prefix):
+            raise ValueError("Bitchat wire budget leaves no room for the message body")
         was_truncated = truncated_text != text
         rendered_bytes = len(truncated_text.encode("utf-8"))
 
@@ -190,7 +195,7 @@ class BitchatRenderer:
             "truncated": was_truncated,
         }
 
-        if prefix_template != "":
+        if prefix_template != "" and prefix_result.template_used:
             metadata["relay_prefix_template"] = prefix_result.template_used
             metadata["relay_prefix_rendered"] = rendered_prefix
             metadata["relay_prefix_variables_used"] = prefix_vars_used

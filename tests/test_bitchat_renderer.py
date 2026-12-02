@@ -66,9 +66,9 @@ def renderer(monkeypatch):
     return BitchatRenderer(configs={TARGET: BitchatConfig(adapter_id=TARGET)})
 
 
-async def render(renderer, **ctx_overrides):
+async def render(renderer, event=None, **ctx_overrides):
     return await renderer.render(
-        message(),
+        event if event is not None else message(),
         RenderingContext(
             target_adapter=TARGET,
             target_platform="bitchat",
@@ -158,3 +158,41 @@ async def test_backend_bound_stays_non_binding(renderer):
     result = await render(renderer, source_origin_label="MatrixRoom")
     assert result.metadata["max_text_bytes"] == PUBLIC_TEXT_BYTES
     assert not result.metadata["truncated"]
+
+
+async def test_unusable_sender_leaves_no_prefix_metadata(renderer, monkeypatch):
+    from medre.core.rendering.attribution import RelayAttribution
+
+    monkeypatch.setattr(
+        "medre.adapters.bitchat.renderer.resolve_relay_attribution",
+        lambda *args, **kwargs: RelayAttribution(
+            source_platform="matrix",
+            source_sender_label="\x07",
+            source_sender_short_label="   ",
+        ),
+    )
+    result = await render(renderer)
+    assert result.payload["text"] == "Hello from Matrix"
+    assert not any(key.startswith("relay_prefix_") for key in result.metadata)
+
+
+async def test_empty_message_cannot_become_attribution_only(renderer):
+    with pytest.raises(ValueError, match="requires a nonempty body"):
+        await render(renderer, message(text=""))
+
+
+async def test_utf8_budget_cannot_leave_only_attribution(renderer):
+    with pytest.raises(ValueError, match="no room for the message body"):
+        await render(
+            renderer,
+            message(text="🌍"),
+            max_text_bytes=len("[MA] Sam Lakes: ") + 1,
+        )
+
+
+async def test_json_frame_budget_cannot_leave_only_attribution(renderer):
+    renderer._configs[TARGET] = replace(
+        renderer._configs[TARGET], relay_prefix="\x01" * (PUBLIC_TEXT_BYTES // 2)
+    )
+    with pytest.raises(ValueError, match="no room for the message body"):
+        await render(renderer, message(text="body"))
