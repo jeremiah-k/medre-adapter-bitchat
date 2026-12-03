@@ -1,12 +1,27 @@
-# medre-adapter-bitchat
+# MEDRE Bitchat adapter
 
-Bridge public Bitchat `#mesh` text to another MEDRE adapter. MEDRE starts a
-local Witchat process to talk to nearby phones over Bluetooth.
+Bring nearby Bitchat users into a chat room or radio conversation through
+[MEDRE](https://github.com/jeremiah-k/medre). The adapter uses a local Witchat
+process to exchange text with phones in Bluetooth range. A route can carry
+messages between Bitchat's public `#mesh` and, for example, a Matrix room.
 
 ## Set up a bridge
 
-Use a Linux host with BlueZ and a Bluetooth controller. Install MEDRE, the
-Bitchat adapter wheel, and your other adapter into one Python environment.
+Use a Linux host with BlueZ, a Bluetooth controller, and Python 3.11 or later.
+Install MEDRE, `medre-adapter-bitchat`, and your other adapter into one Python
+environment:
+
+```bash
+python -m pip install medre medre-adapter-bitchat
+```
+
+Or with [uv](https://docs.astral.sh/uv/getting-started/installation/):
+
+```bash
+uv tool install medre
+medre adapters install bitchat
+```
+
 Follow the [Witchat build instructions](docs/BACKEND.md#build-and-configure)
 for the tested backend revision.
 
@@ -36,45 +51,25 @@ Send a short test message each way and check the receiving app. The adapter
 connects to the public mesh in Bluetooth range. Use test messages suitable
 for nearby peers to read.
 
-## What this adapter does
+## What to expect
 
-- **Public `#mesh` text, explicit routes.** The adapter serves exactly
-  one public mesh room (`#mesh` by default) and bridges text both ways
-  through configured MEDRE routes.
-- **Native IDs for dedup.** The backend's stable message key
-  (`bitchat.pub.v1:<sender>:<timestamp_ms>:<sha256(body)>`) is used
-  verbatim for the canonical event. The adapter reserves in-flight
-  publications and caches 1,024 completed keys. MEDRE storage owns
-  deduplication across adapter restarts.
-- **Gossip history stays out of live forwarding.** The adapter uses live
-  observations for routing and skips replayed mesh history.
-- **Own echoes are suppressed.** The node's own sends echo back through
-  the mesh; the adapter suppresses them by the reported node identity so
-  a send can never be relayed back out.
-- **Honest send evidence.** `sent_local` (completed local BLE handoff)
-  is the only completed-handoff claim. `no_link`, `no_radio`,
-  `overflow`, `partial`, and `uncertain` are honest failures;
-  `too_large` and `invalid` are permanent payload refusals; a send still
-  `queued` at the deliver budget uses MEDRE's deferred contract with
-  attempt provenance and later feedback.
+Messages forwarded into Bitchat are public to nearby mesh participants. Give
+the route only conversations you intend to share. The released adapter
+carries public text. Private messages, files, and internet relays are
+outside its scope.
 
-WAN relay integration, private sessions, files, and generic Nostr are
-out of scope for this adapter.
-
-The renderer rejects empty public text and any send whose byte or frame budget
-would remove the entire body after attribution.
+MEDRE forwards live observations and uses the backend's native message
+key to identify repeats across restarts. The adapter filters its own echo
+and skips messages replayed from mesh history. A completed local Bluetooth
+handoff means the frames crossed the local writer. Check the receiving app
+to confirm delivery.
 
 ## Backend
 
-Witchat (MIT, <https://github.com/BarefootJoey/witchat>), pinned and
-tested at revision `f96e7366ca0e3d4c94a65e8815796942cf7bacfc` on the
-maintainer fork's `feat/headless-public-mesh` branch — see
-[docs/BACKEND.md](docs/BACKEND.md) for the revision history, the
-reproduction steps, and the contract mapping. The adapter performs no
-network fetches for the backend: the operator supplies the binary path
-via `backend_command`.
-Stock Bitchat phones remain the reference clients for interoperability
-qualification.
+Build the compatible [Witchat](https://github.com/BarefootJoey/witchat)
+backend from the revision in the [backend guide](docs/BACKEND.md).
+The adapter uses the binary you supply in `backend_command`. The guide
+also describes the protocol and stock Bitchat phone tests.
 
 ## Testing without hardware
 
