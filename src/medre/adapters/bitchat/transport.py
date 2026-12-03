@@ -136,7 +136,6 @@ class BitchatSubprocessTransport:
         self._started: bool = False
         self._admission_closed = False
         self._stop_task: asyncio.Task[None] | None = None
-        self._reader_ended = False
 
         self._message_dispatch = asyncio.Event()
         self._messages_enabled = False
@@ -164,8 +163,11 @@ class BitchatSubprocessTransport:
     @property
     def running(self) -> bool:
         """Whether the backend process is alive and the reader is active."""
+        process = self._process
         return (
             self._started
+            and process is not None
+            and process.returncode is None
             and not self._admission_closed
             and self._stop_task is None
             and not self._goodbye_event.is_set()
@@ -218,11 +220,7 @@ class BitchatSubprocessTransport:
                         transient=False,
                     )
                 await self._radio_state_event.wait()
-                if (
-                    self._radio_state is None
-                    or self._reader_ended
-                    or self._stop_task is not None
-                ):
+                if self._radio_state is None or not self.running:
                     raise BitchatConnectionError("backend exited during startup")
                 self._messages_enabled = True
                 self._message_dispatch.set()
@@ -590,7 +588,6 @@ class BitchatSubprocessTransport:
                         continue
                 self._dispatch(frame)
         finally:
-            self._reader_ended = True
             self._goodbye_event.set()
             self._hello_event.set()
             self._radio_state_event.set()

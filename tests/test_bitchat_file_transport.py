@@ -8,6 +8,7 @@ import sys
 from unittest.mock import AsyncMock
 
 import pytest
+from medre_bitchat_tests.helpers.async_utils import wait_until
 
 from medre.adapters.bitchat.limits import PUBLIC_FILE_BYTES
 from medre.adapters.bitchat.protocol import FileEvent, MessageEvent
@@ -120,3 +121,39 @@ for line in sys.stdin:
         monkeypatch.setattr(stdin, "drain", original_drain)
         await transport.stop(5)
     assert transport.returncode == 0
+
+
+@pytest.mark.asyncio
+async def test_exited_backend_retires_capabilities_before_stdout_is_drained() -> None:
+    script = """
+import json, sys
+
+def emit(**frame):
+    print(json.dumps(dict(v=1, **frame)), flush=True)
+
+emit(type="hello", protocol=1, node={"peer_id":"aa"*8}, public_file_max_bytes=98304)
+emit(type="radio_state", ready=True)
+sys.stdin.readline()
+emit(type="message", key="bitchat.pub.v1:"+"bb"*8+":1700000000000:"+"cd"*32,
+    peer_id="bb"*8, timestamp_ms=1700000000000, text="pending", provenance="live")
+"""
+    transport = BitchatSubprocessTransport(
+        command=[sys.executable, "-c", script],
+        logger=logging.getLogger(__name__),
+        on_message=lambda event: None,
+    )
+    try:
+        await transport.start(5)
+        assert transport.running
+        assert transport.hello is not None
+        assert transport.hello.public_file_max_bytes == PUBLIC_FILE_BYTES
+
+        transport._message_dispatch.clear()
+        transport._running_stdin().write(b"exit\n")
+        assert await wait_until(lambda: transport.returncode is not None)
+        assert transport._reader_task is not None
+        assert not transport._reader_task.done()
+        assert not transport.running
+    finally:
+        transport._message_dispatch.set()
+        await transport.stop(5)
