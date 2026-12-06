@@ -34,7 +34,8 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any, Mapping
 
 from medre.adapters.metadata import project_source_fields
-from medre.core.events import CanonicalEvent
+from medre.core.events import CanonicalEvent, EventKind
+from medre.core.events.attachments import attachment_descriptor_from_event_payload
 from medre.core.events.text import select_message_body
 from medre.core.rendering.attribution import (
     TRUNCATABLE_RELAY_LABELS,
@@ -101,6 +102,12 @@ class BitchatRenderer:
                 f"{sorted(self._configs.keys())}"
             ) from None
 
+        if (
+            event.event_kind == EventKind.MESSAGE_FILE
+            and ctx.delivery_strategy != "fallback_text"
+        ):
+            return self._render_file(event, ctx, adapter_config.channel)
+
         selected_max_text_bytes = (
             ctx.max_text_bytes
             if ctx.max_text_bytes is not None
@@ -121,6 +128,10 @@ class BitchatRenderer:
         if is_fallback:
             from medre.core.rendering.relations import compose_relation_text
 
+            if not text and event.event_kind == EventKind.MESSAGE_FILE:
+                descriptor = attachment_descriptor_from_event_payload(event.payload)
+                filename = descriptor.filename if descriptor is not None else None
+                text = f"[Attachment: {filename}]" if filename else "[Attachment]"
             text = compose_relation_text(event, text)
 
         if not text:
@@ -213,6 +224,37 @@ class BitchatRenderer:
             metadata=metadata,
             truncated=was_truncated,
             fallback_applied="strategy_fallback_text" if is_fallback else None,
+        )
+
+    def _render_file(
+        self, event: CanonicalEvent, ctx: RenderingContext, channel: str
+    ) -> RenderingResult:
+        descriptor = attachment_descriptor_from_event_payload(event.payload)
+        if descriptor is None or not descriptor.retained:
+            reason = (
+                descriptor.unavailable_reason
+                if descriptor is not None
+                else "not_retained"
+            )
+            raise ValueError(f"attachment_unavailable:{reason}")
+        body = select_message_body(event.payload)
+        if body and (
+            body != descriptor.filename or event.payload.get("caption_present") is True
+        ):
+            raise ValueError("bitchat public files cannot carry an author caption")
+        return RenderingResult(
+            event_id=event.event_id,
+            target_adapter=ctx.target_adapter,
+            target_channel=ctx.target_channel,
+            payload={
+                "op": "send_public_file",
+                "channel": channel,
+                "content_ref": descriptor.content_ref,
+                "size_bytes": descriptor.size_bytes,
+                "filename": descriptor.filename,
+                "mime_type": descriptor.mime_type or "application/octet-stream",
+            },
+            metadata={"renderer": self.name},
         )
 
 

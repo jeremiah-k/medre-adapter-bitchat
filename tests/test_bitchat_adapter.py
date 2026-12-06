@@ -14,7 +14,8 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-from unittest.mock import AsyncMock
+from dataclasses import replace
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from medre.core.contracts.adapter import (
@@ -553,7 +554,9 @@ class TestSendMapping:
                 patch.setattr(stdin, "drain", stall)
                 patch.setattr(stdin, "write", writes.append)
                 async with asyncio.timeout(1):
-                    with pytest.raises(AdapterSendError, match="pipe did not drain"):
+                    with pytest.raises(
+                        AdapterSendError, match="not submitted before the send deadline"
+                    ):
                         await adapter.deliver(make_render("hello"))
             assert not transport._pending
             assert writes == []
@@ -581,7 +584,7 @@ class TestSendMapping:
     async def test_queued_wait_cannot_register_deferral_after_stop_begins(
         self, make_adapter_context, monkeypatch
     ):
-        from unittest.mock import AsyncMock, Mock
+        from unittest.mock import AsyncMock
 
         async with running_adapter(make_adapter_context) as adapter:
             transport = adapter._transport
@@ -711,15 +714,27 @@ class TestSendMapping:
             result = await adapter.deliver(render)
             assert result.disposition == "transport_handoff"
 
-    async def test_before_native_send_grant_is_invoked_when_present(
-        self, make_adapter_context
+    async def test_before_native_send_grant_runs_after_pipe_drain(
+        self, make_adapter_context, monkeypatch
     ):
         grants: list[int] = []
+        drained = asyncio.Event()
 
         async def grant() -> None:
+            assert drained.is_set()
             grants.append(1)
 
         async with running_adapter(make_adapter_context) as adapter:
+            transport = adapter._transport
+            assert transport is not None
+            stdin = transport._running_stdin()
+            drain = stdin.drain
+
+            async def observe_drain():
+                await drain()
+                drained.set()
+
+            monkeypatch.setattr(stdin, "drain", observe_drain)
             render = RenderingResult(
                 event_id="evt-1",
                 target_adapter=adapter.adapter_id,
@@ -731,6 +746,45 @@ class TestSendMapping:
             result = await adapter.deliver(render)
             assert result.disposition == "transport_handoff"
             assert grants == [1]
+
+    async def test_stop_requested_during_grant_refuses_native_submission(
+        self, make_adapter_context, monkeypatch
+    ):
+        entered = asyncio.Event()
+        release = asyncio.Event()
+        async with running_adapter(make_adapter_context) as adapter:
+            transport = adapter._transport
+            assert transport is not None
+            stdin = transport._running_stdin()
+            write = Mock(wraps=stdin.write)
+            monkeypatch.setattr(stdin, "write", write)
+            original_stop = adapter._stop_backend
+
+            async def paused_stop(timeout):
+                entered.set()
+                await release.wait()
+                await original_stop(timeout)
+
+            monkeypatch.setattr(adapter, "_stop_backend", paused_stop)
+            stop_task = None
+
+            async def grant():
+                nonlocal stop_task
+                stop_task = asyncio.create_task(adapter.stop())
+                await entered.wait()
+                assert not transport.running
+
+            try:
+                render = replace(make_render("hello"), before_native_send=grant)
+                with pytest.raises(AdapterSendError, match="backend is not running"):
+                    await adapter.deliver(render)
+                write.assert_not_called()
+                assert not transport._pending
+                assert adapter.diagnostics()["sends_submitted"] == 0
+            finally:
+                release.set()
+                if stop_task is not None:
+                    await stop_task
 
 
 class TestSimulateLifecycle:

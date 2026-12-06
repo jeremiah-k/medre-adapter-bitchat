@@ -26,8 +26,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from medre.adapters.bitchat.identity import message_key_matches
-from medre.adapters.bitchat.protocol import PROVENANCE_GOSSIP, MessageEvent
+from medre.adapters.bitchat.identity import file_key_matches, message_key_matches
+from medre.adapters.bitchat.protocol import PROVENANCE_GOSSIP, FileEvent, MessageEvent
 
 __all__ = [
     "REASON_EMPTY_TEXT",
@@ -88,12 +88,20 @@ class BitchatMessageGate:
         """Record the node identity reported on ``hello``."""
         self._own_peer_id = peer_id
 
-    def classify(self, event: MessageEvent) -> ClassificationResult:
+    def classify(self, event: MessageEvent | FileEvent) -> ClassificationResult:
         """Return the gate decision for one backend message event."""
         if self._own_peer_id is not None and event.peer_id == self._own_peer_id:
             return ClassificationResult(action="ignore", reason=REASON_OWN_ECHO)
         if event.provenance == PROVENANCE_GOSSIP:
             return ClassificationResult(action="ignore", reason=REASON_GOSSIP)
+        if isinstance(event, FileEvent):
+            if (
+                not event.verified
+                or not event.data
+                or not file_key_matches(event.key, event.peer_id, event.timestamp_ms)
+            ):
+                return ClassificationResult(action="ignore", reason=REASON_MALFORMED)
+            return ClassificationResult(action="relay", reason=REASON_RELAY)
         if not event.text:
             return ClassificationResult(action="ignore", reason=REASON_EMPTY_TEXT)
         if not message_key_matches(event.key, event.peer_id, event.timestamp_ms):
