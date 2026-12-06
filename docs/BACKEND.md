@@ -38,6 +38,37 @@ backend_command: [/opt/witchat/witchat, --headless-mesh]
 Add `--no-advertise` to run in central-only mode. Use
 `connection_type: fake` for the bundled test backend.
 
+## Public files
+
+The text-qualified revision above does not implement public files. For
+source and test qualification of the public-file extension, build the
+[Witchat file-capable revision `4106a6e`](https://github.com/jeremiah-k/witchat/tree/4106a6e7633f8e4f569b8a13acc4d1fd4ac082a0)
+in the same checkout:
+
+```bash
+git switch --detach 4106a6e7633f8e4f569b8a13acc4d1fd4ac082a0
+cargo build --locked --release --bin witchat
+```
+
+```yaml
+connection_type: subprocess
+backend_command: [/opt/witchat/witchat, --headless-mesh, --headless-public-files]
+```
+
+This revision provides the negotiated file contract and passed hosted
+workspace tests; it is not a hardware-qualified replacement for the text
+pin. Requalify the final upstream revision before deployment. Its hello
+frame advertises the supported byte ceiling. Enable MEDRE's `attachments.enabled`
+to retain and deliver content. The public mesh can carry signed files up to
+the advertised bound when a link can complete the full transfer. Check the
+recipient independently if receiver evidence matters. The first hello fixes
+the node identity and file limit for the lifetime of the backend process.
+
+The adapter admits file metadata and bytes together through core. Rendered
+work contains a reference that is usable only for the owning event. A
+captioned file requires a caption-capable route. The Bitchat wire command
+uses the original safe filename and has no field for author captions.
+
 ## Contract source of truth
 
 The v1 newline-delimited JSON contract is documented in the pinned
