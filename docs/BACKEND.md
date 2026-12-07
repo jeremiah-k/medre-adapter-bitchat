@@ -4,6 +4,10 @@ The `bitchat` adapter drives one Witchat headless public-mesh backend
 subprocess (`witchat --headless-mesh`). Build the tested source and set
 `backend_command` in the adapter configuration.
 
+The backend source lives on the maintainer fork while the headless public-mesh
+work is in review upstream; nothing is merged into the upstream Witchat
+repository yet. Build the pinned fork revision below.
+
 ## Tested revision
 
 [Witchat `f96e736`](https://github.com/jeremiah-k/witchat/tree/f96e7366ca0e3d4c94a65e8815796942cf7bacfc)
