@@ -5,6 +5,15 @@ Bring nearby Bitchat users into a chat room or radio conversation through
 process to exchange text with phones in Bluetooth range. A route can carry
 messages between Bitchat's public `#mesh` and, for example, a Matrix room.
 
+## Status: work in progress
+
+This adapter is a work in progress. It depends on the Witchat headless
+backend, whose public-mesh work is in review on the maintainer fork; nothing
+is merged into the upstream Witchat repository yet. The instructions below
+target the pinned fork revision and stay subject to change until that backend
+work lands. Do not rely on this adapter for an unattended bridge before the
+backend is merged and the adapter is requalified against the merged revision.
+
 ## Set up a bridge
 
 Use a Linux host with BlueZ, a Bluetooth controller, and Python 3.11 or later.
