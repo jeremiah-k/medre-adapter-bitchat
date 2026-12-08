@@ -51,12 +51,17 @@ more than 16 in-flight sends report ``overflow``.
 from __future__ import annotations
 
 import argparse
+import base64
 import hashlib
 import json
 import sys
 import threading
 import time
 from typing import Any
+
+from medre.adapters.bitchat.errors import BitchatProtocolError
+from medre.adapters.bitchat.limits import MAX_FILE_STDIN_LINE_BYTES, PUBLIC_FILE_BYTES
+from medre.adapters.bitchat.protocol import validate_file_metadata
 
 PROTOCOL_VERSION = 1
 PUBLIC_BODY_BYTES = 32768
@@ -90,6 +95,7 @@ class FakeBackend:
         send_state: str,
         send_delay_ms: int,
         echo_sends: bool,
+        public_files: bool = False,
         stdin: Any = sys.stdin,
         stdout: Any = sys.stdout,
     ) -> None:
@@ -100,6 +106,7 @@ class FakeBackend:
         self.send_state = send_state
         self.send_delay_ms = send_delay_ms
         self.echo_sends = echo_sends
+        self.public_files = public_files
         self._stdin = stdin
         self._stdout = stdout
         self._lock = threading.Lock()
@@ -124,6 +131,9 @@ class FakeBackend:
                 "node": {"peer_id": self.peer_id, "nickname": self.nickname},
                 "identity": "/dev/null",
                 "advertise": True,
+                "public_file_max_bytes": (
+                    PUBLIC_FILE_BYTES if self.public_files else None
+                ),
             }
         )
 
@@ -208,7 +218,8 @@ class FakeBackend:
     # -- Frame handling -----------------------------------------------------
 
     def handle_line(self, line: str) -> None:
-        if len(line.encode("utf-8", "replace")) > MAX_STDIN_LINE_BYTES:
+        limit = MAX_FILE_STDIN_LINE_BYTES if self.public_files else MAX_STDIN_LINE_BYTES
+        if len(line.encode("utf-8", "replace")) > limit:
             self.emit_error("line_too_large")
             return
         try:
@@ -226,6 +237,10 @@ class FakeBackend:
 
         if frame_type == "send_public":
             self.handle_send_public(raw)
+        elif frame_type == "send_public_file" and self.public_files:
+            self.handle_send_public(raw, file=True)
+        elif frame_type == "fake_emit_file" and self.public_files:
+            self.emit({**raw, "type": "file"})
         elif frame_type == "radio_state":
             self.emit_radio_state()
         elif frame_type == "shutdown":
@@ -252,7 +267,7 @@ class FakeBackend:
         else:
             self.emit_error("unknown_type")
 
-    def handle_send_public(self, raw: dict[str, Any]) -> None:
+    def handle_send_public(self, raw: dict[str, Any], *, file: bool = False) -> None:
         request_id = raw.get("request_id")
         if not isinstance(request_id, str) or not request_id:
             self.emit_error("missing_request_id")
@@ -262,7 +277,19 @@ class FakeBackend:
             # leaves the original request active.
             self.emit_error("request_id_in_use", request_id=request_id)
             return
-        text = raw.get("text")
+        if file:
+            try:
+                validate_file_metadata(raw.get("filename"), raw.get("mime_type"))
+            except BitchatProtocolError:
+                self.emit(
+                    {
+                        "type": "send_result",
+                        "request_id": request_id,
+                        "state": "invalid",
+                    }
+                )
+                return
+        text = raw.get("data_b64" if file else "text")
         if not isinstance(text, str):
             self.emit_error("invalid_text", request_id=request_id)
             return
@@ -276,11 +303,13 @@ class FakeBackend:
             )
             return
         try:
-            body_size = len(text.encode("utf-8"))
-        except UnicodeEncodeError:
+            data = (
+                base64.b64decode(text, validate=True) if file else text.encode("utf-8")
+            )
+        except ValueError:
             self.emit_error("invalid_text", request_id=request_id)
             return
-        if body_size > PUBLIC_BODY_BYTES:
+        if not data or len(data) > (PUBLIC_FILE_BYTES if file else PUBLIC_BODY_BYTES):
             self.emit(
                 {
                     "type": "send_result",
@@ -311,33 +340,45 @@ class FakeBackend:
 
         self._sends_seen += 1
         timestamp_ms = int(time.time() * 1000)
-        key = self.stable_key(self.peer_id, timestamp_ms, text)
+        if file:
+            digest = hashlib.sha256(data).hexdigest()
+            key = f"bitchat.file.v1:{self.peer_id}:{timestamp_ms}:{digest}"
+            echo = {
+                "type": "file",
+                "data_b64": text,
+                "kind": "file",
+                "filename": raw.get("filename"),
+                "mime_type": raw.get("mime_type"),
+            }
+        else:
+            key = self.stable_key(self.peer_id, timestamp_ms, text)
+            echo = {"type": "message", "text": text}
         self.emit({"type": "send_result", "request_id": request_id, "state": "queued"})
         if self.send_delay_ms == 0:
-            self.emit_terminal(request_id, text, key, timestamp_ms)
+            self.emit_terminal(request_id, echo, key, timestamp_ms)
             return
         timer = threading.Timer(
             self.send_delay_ms / 1000.0,
             self.finish_delayed,
-            args=(request_id, text, key, timestamp_ms),
+            args=(request_id, echo, key, timestamp_ms),
         )
         timer.daemon = True
         self._in_flight[request_id] = (timer, key)
         timer.start()
 
     def finish_delayed(
-        self, request_id: str, text: str, key: str, timestamp_ms: int
+        self, request_id: str, echo: dict[str, Any], key: str, timestamp_ms: int
     ) -> None:
         with self._lock:
             if request_id in self._in_flight:
                 try:
-                    self.emit_terminal(request_id, text, key, timestamp_ms)
+                    self.emit_terminal(request_id, echo, key, timestamp_ms)
                 except OSError:
                     # The controller no longer consumes terminal output.
                     pass
 
     def emit_terminal(
-        self, request_id: str, text: str, key: str, timestamp_ms: int
+        self, request_id: str, echo: dict[str, Any], key: str, timestamp_ms: int
     ) -> None:
         state = self.send_state
         result: dict[str, Any] = {
@@ -358,12 +399,11 @@ class FakeBackend:
         if state == "sent_local" and self.echo_sends:
             self.emit(
                 {
-                    "type": "message",
+                    **echo,
                     "key": key,
                     "peer_id": self.peer_id,
                     "display_name": self.nickname,
                     "timestamp_ms": timestamp_ms,
-                    "text": text,
                     "provenance": "live",
                     "verified": True,
                     "ingress": "in:FF",
@@ -464,6 +504,7 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
         default="sent_local",
     )
     parser.add_argument("--send-delay-ms", type=int, default=0)
+    parser.add_argument("--headless-public-files", action="store_true")
     parser.add_argument(
         "--echo-sends",
         action="store_true",
@@ -482,6 +523,7 @@ def main(argv: list[str] | None = None) -> int:
         send_state=args.send_state,
         send_delay_ms=args.send_delay_ms,
         echo_sends=args.echo_sends,
+        public_files=args.headless_public_files,
     )
     return backend.run()
 

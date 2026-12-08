@@ -13,8 +13,9 @@ Ownership and bounds
   stops with a failing exit status when its 128-line stdout backlog
   fills, so the transport never lets that backlog grow.
 - The backend applies backpressure itself (32-line command backlog); the
-  writer awaits ``drain()`` after every command so a saturated backend
-  pushes back through the pipe instead of growing unbounded queues.
+  writer drains previously buffered bytes before admitting a command, so
+  backpressure remains bounded without confusing a submitted command with
+  a pre-submission timeout.
 - Every in-flight send is one pending entry keyed by a unique
   ``request_id``. A terminal result resolves the waiter; results that
   arrive after the waiter stopped waiting are reported through the
@@ -33,7 +34,7 @@ import asyncio
 import logging
 import signal
 from dataclasses import dataclass
-from typing import Callable
+from typing import Awaitable, Callable
 
 from medre.adapters.bitchat import protocol
 from medre.adapters.bitchat.errors import (
@@ -41,8 +42,10 @@ from medre.adapters.bitchat.errors import (
     BitchatProtocolError,
     BitchatSendError,
 )
+from medre.adapters.bitchat.identity import parse_file_key, parse_message_key
 from medre.adapters.bitchat.limits import MAX_STDOUT_LINE_BYTES, PROTOCOL_VERSION
 from medre.adapters.bitchat.protocol import (
+    FileEvent,
     Goodbye,
     HelloInfo,
     MessageEvent,
@@ -63,6 +66,7 @@ class _PendingSend:
     queued: bool = False
     # Submission owns the terminal result until its caller relinquishes it.
     claimed: bool = True
+    file: bool = False
 
 
 class SendCancelled(asyncio.CancelledError):
@@ -104,7 +108,7 @@ class BitchatSubprocessTransport:
         *,
         command: list[str],
         logger: logging.Logger,
-        on_message: Callable[[MessageEvent], None],
+        on_message: Callable[[MessageEvent | FileEvent], None],
         on_hello: Callable[[HelloInfo], None] | None = None,
         on_radio_state: Callable[[RadioState], None] | None = None,
         on_send_result: Callable[[SendResult], None] | None = None,
@@ -130,8 +134,8 @@ class BitchatSubprocessTransport:
         self._stdin_lock = asyncio.Lock()
         self._protocol_error_count: int = 0
         self._started: bool = False
+        self._admission_closed = False
         self._stop_task: asyncio.Task[None] | None = None
-        self._reader_ended = False
 
         self._message_dispatch = asyncio.Event()
         self._messages_enabled = False
@@ -159,8 +163,12 @@ class BitchatSubprocessTransport:
     @property
     def running(self) -> bool:
         """Whether the backend process is alive and the reader is active."""
+        process = self._process
         return (
             self._started
+            and process is not None
+            and process.returncode is None
+            and not self._admission_closed
             and self._stop_task is None
             and not self._goodbye_event.is_set()
         )
@@ -212,11 +220,7 @@ class BitchatSubprocessTransport:
                         transient=False,
                     )
                 await self._radio_state_event.wait()
-                if (
-                    self._radio_state is None
-                    or self._reader_ended
-                    or self._stop_task is not None
-                ):
+                if self._radio_state is None or not self.running:
                     raise BitchatConnectionError("backend exited during startup")
                 self._messages_enabled = True
                 self._message_dispatch.set()
@@ -258,8 +262,13 @@ class BitchatSubprocessTransport:
         )
         self._started = True
 
+    def close_admission(self) -> None:
+        """Fence new commands before asynchronous process cleanup begins."""
+        self._admission_closed = True
+
     async def stop(self, shutdown_timeout: float) -> None:
         """Own one shutdown and keep draining stdout until the child exits."""
+        self.close_admission()
         self._message_dispatch.set()
         if self._stop_task is None and self._spawn_task is not None:
             self._stop_task = asyncio.create_task(
@@ -370,7 +379,9 @@ class BitchatSubprocessTransport:
 
     # -- Commands -----------------------------------------------------------
 
-    async def send_public(self, text: str) -> str:
+    async def send_public(
+        self, text: str, *, before_submit: Callable[[], Awaitable[None]] | None = None
+    ) -> str:
         """Submit one ``send_public`` request and return its ``request_id``.
 
         The caller awaits the terminal result through :meth:`wait_send`.
@@ -379,33 +390,71 @@ class BitchatSubprocessTransport:
         same refusal the backend itself would apply, applied before the
         wire.
         """
+        return await self._submit(
+            lambda request_id: protocol.encode_send_public(request_id, text),
+            before_submit=before_submit,
+        )
+
+    async def send_public_file(
+        self,
+        *,
+        filename: str | None,
+        mime_type: str,
+        data: bytes,
+        before_submit: Callable[[], Awaitable[None]] | None = None,
+    ) -> str:
+        """Send bytes using the backend's advertised public file support."""
+        limit = self._hello.public_file_max_bytes if self._hello is not None else None
+        if limit is None or len(data) > limit:
+            raise BitchatSendError(
+                "public file exceeds backend capability", transient=False
+            )
+        return await self._submit(
+            lambda request_id: protocol.encode_send_public_file(
+                request_id, filename=filename, mime_type=mime_type, data=data
+            ),
+            before_submit=before_submit,
+            file=True,
+        )
+
+    async def _submit(
+        self,
+        encode: Callable[[str], str],
+        *,
+        before_submit: Callable[[], Awaitable[None]] | None,
+        file: bool = False,
+    ) -> str:
         async with self._stdin_lock:
             stdin = self._running_stdin()
             request_id = protocol.new_send_request_id()
             try:
-                line = protocol.encode_send_public(request_id, text)
+                line = encode(request_id)
             except BitchatProtocolError as exc:
                 raise BitchatSendError(str(exc), transient=False) from exc
             # Drain previously buffered bytes before this command. Once write
             # returns, only the backend's protocol can resolve this send.
             try:
                 await stdin.drain()
+            except OSError as exc:
+                raise BitchatSendError(
+                    "backend stdin refused the send", transient=True
+                ) from exc
+            stdin = self._running_stdin()
+            if before_submit is not None:
+                await before_submit()
                 stdin = self._running_stdin()
-                future: asyncio.Future[SendResult] = (
-                    asyncio.get_running_loop().create_future()
-                )
-                self._pending[request_id] = _PendingSend(request_id, future)
+
+            future: asyncio.Future[SendResult] = (
+                asyncio.get_running_loop().create_future()
+            )
+            self._pending[request_id] = _PendingSend(request_id, future, file=file)
+            try:
                 stdin.write((line + "\n").encode("utf-8"))
             except OSError as exc:
-                submitted = request_id in self._pending
                 self.forget_send(request_id)
                 raise BitchatSendError(
-                    (
-                        "backend stdin failed; inspect the mesh before replay"
-                        if submitted
-                        else "backend stdin refused the send"
-                    ),
-                    transient=not submitted,
+                    "backend stdin failed; inspect the mesh before replay",
+                    transient=False,
                 ) from exc
             return request_id
 
@@ -525,7 +574,7 @@ class BitchatSubprocessTransport:
                 except BitchatProtocolError as exc:
                     self._record_protocol_error(str(exc))
                     continue
-                if isinstance(frame, MessageEvent):
+                if isinstance(frame, (MessageEvent, FileEvent)):
                     if (
                         not self._hello_event.is_set()
                         or not self._radio_state_event.is_set()
@@ -539,7 +588,6 @@ class BitchatSubprocessTransport:
                         continue
                 self._dispatch(frame)
         finally:
-            self._reader_ended = True
             self._goodbye_event.set()
             self._hello_event.set()
             self._radio_state_event.set()
@@ -554,6 +602,9 @@ class BitchatSubprocessTransport:
 
     def _dispatch(self, frame: ParsedBackendFrame) -> None:
         if isinstance(frame, HelloInfo):
+            if self._hello is not None:
+                self._record_protocol_error("duplicate backend hello")
+                return
             self._hello = frame
             self._hello_event.set()
             if self._on_hello is not None:
@@ -564,6 +615,14 @@ class BitchatSubprocessTransport:
             if self._on_radio_state is not None:
                 self._on_radio_state(frame)
         elif isinstance(frame, MessageEvent):
+            self._on_message(frame)
+        elif isinstance(frame, FileEvent):
+            limit = (
+                self._hello.public_file_max_bytes if self._hello is not None else None
+            )
+            if limit is None or len(frame.data) > limit:
+                self._record_protocol_error("file exceeds backend capability")
+                return
             self._on_message(frame)
         elif isinstance(frame, SendResult):
             self._dispatch_send_result(frame)
@@ -584,6 +643,18 @@ class BitchatSubprocessTransport:
             return
         if pending.future.done():
             return
+        if result.state == "sent_local":
+            parse_key = parse_file_key if pending.file else parse_message_key
+            parsed = parse_key(result.key)
+            if parsed is None or (
+                pending.file
+                and self._hello is not None
+                and parsed.sender != self._hello.peer_id
+            ):
+                self._record_protocol_error(
+                    "send result does not match the submitted command"
+                )
+                result = SendResult(result.request_id, "uncertain", None, (), ())
         pending.future.set_result(result)
         if not pending.claimed:
             self._pending.pop(result.request_id, None)

@@ -32,8 +32,8 @@
         "schema_version": { "const": 1 },
         "key": {
           "type": "string",
-          "description": "The backend's stable public-message key: bitchat.pub.v1:<sender_hex>:<timestamp_ms>:<sha256-of-body>. Used verbatim as the native ref; never re-derived.",
-          "pattern": "^bitchat\\.pub\\.v1:[0-9a-f]+:[0-9]+:[0-9a-f]{64}$"
+          "description": "The backend's stable key: bitchat.pub.v1:<sender_hex>:<timestamp_ms>:<sha256-of-body> for public text, bitchat.file.v1:<sender_hex>:<timestamp_ms>:<sha256-of-body> for verified public files. Used verbatim as the native ref; never re-derived.",
+          "pattern": "^bitchat\\.(pub|file)\\.v1:[0-9a-f]+:[0-9]+:[0-9a-f]{64}$"
         },
         "peer_id": { "type": "string", "description": "Sender id hex as reported by the backend." },
         "display_name": { "type": ["string", "null"], "description": "Sender's announced nickname, or a short id when unknown." },

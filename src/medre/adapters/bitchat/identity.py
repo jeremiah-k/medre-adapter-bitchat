@@ -29,6 +29,9 @@ BITCHAT_KEY_PREFIX: Final[str] = "bitchat.pub.v1:"
 _KEY_RE = re.compile(
     r"^bitchat\.pub\.v1:(?P<sender>[0-9a-f]+):(?P<ts>[0-9]+):(?P<digest>[0-9a-f]{64})$"
 )
+_FILE_KEY_RE = re.compile(
+    r"^bitchat\.file\.v1:(?P<sender>[0-9a-f]+):(?P<ts>[0-9]+):(?P<digest>[0-9a-f]{64})$"
+)
 
 
 class KeyComponents:
@@ -76,9 +79,18 @@ def parse_message_key(key: object) -> KeyComponents | None:
     never raises into ingress: the caller decides how to account a frame
     without a usable native identity.
     """
+    return _parse_key(key, _KEY_RE)
+
+
+def parse_file_key(key: object) -> KeyComponents | None:
+    """Parse a signed public file's stable native key."""
+    return _parse_key(key, _FILE_KEY_RE)
+
+
+def _parse_key(key: object, pattern: re.Pattern[str]) -> KeyComponents | None:
     if not isinstance(key, str):
         return None
-    match = _KEY_RE.fullmatch(key)
+    match = pattern.fullmatch(key)
     if match is None:
         return None
     timestamp = match.group("ts")
@@ -100,6 +112,16 @@ def parse_message_key(key: object) -> KeyComponents | None:
 def message_key_matches(key: object, peer_id: str, timestamp_ms: int) -> bool:
     """Check the identity fields duplicated by a backend message frame."""
     parsed = parse_message_key(key)
+    return (
+        parsed is not None
+        and parsed.sender == peer_id
+        and parsed.timestamp_ms == timestamp_ms
+    )
+
+
+def file_key_matches(key: object, peer_id: str, timestamp_ms: int) -> bool:
+    """Check the identity fields duplicated by a verified public file frame."""
+    parsed = parse_file_key(key)
     return (
         parsed is not None
         and parsed.sender == peer_id

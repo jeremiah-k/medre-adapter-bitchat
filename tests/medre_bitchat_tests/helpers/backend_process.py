@@ -46,6 +46,8 @@ def backend_argv(**options: Any) -> list[str]:
         argv += ["--send-delay-ms", str(options.pop("send_delay_ms"))]
     if options.pop("echo_sends", False):
         argv += ["--echo-sends"]
+    if options.pop("public_files", False):
+        argv += ["--headless-public-files"]
     if options:
         raise TypeError(f"unknown backend options: {sorted(options)}")
     return argv

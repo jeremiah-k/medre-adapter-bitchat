@@ -36,23 +36,33 @@ state                  meaning
 
 from __future__ import annotations
 
+import base64
+import binascii
 import json
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 from uuid import uuid4
 
 from medre.adapters.bitchat.errors import BitchatProtocolError
-from medre.adapters.bitchat.identity import message_key_matches, parse_message_key
+from medre.adapters.bitchat.identity import (
+    message_key_matches,
+    parse_file_key,
+    parse_message_key,
+)
 from medre.adapters.bitchat.limits import (
+    MAX_FILE_STDIN_LINE_BYTES,
     MAX_STDIN_LINE_BYTES,
     MAX_STDOUT_LINE_BYTES,
     PROTOCOL_VERSION,
+    PUBLIC_FILE_BYTES,
 )
 
 __all__ = [
     "ADMISSION_REFUSED_STATES",
     "GOODBYE_REASONS",
     "HelloInfo",
+    "FileEvent",
     "MESSAGE_PROVENANCE_VALUES",
     "MessageEvent",
     "ParsedBackendFrame",
@@ -66,6 +76,7 @@ __all__ = [
     "ErrorEvent",
     "encode_radio_state_request",
     "encode_send_public",
+    "encode_send_public_file",
     "encode_shutdown",
     "parse_line",
 ]
@@ -115,6 +126,7 @@ class HelloInfo:
     nickname: str | None
     identity_path: str | None
     advertise: bool | None
+    public_file_max_bytes: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -159,6 +171,24 @@ class MessageEvent:
 
 
 @dataclass(frozen=True, slots=True)
+class FileEvent:
+    """A signed public file received by a backend with file mode enabled."""
+
+    key: str
+    peer_id: str
+    display_name: str | None
+    timestamp_ms: int
+    kind: str
+    filename: str | None
+    mime_type: str
+    data: bytes
+    provenance: str
+    verified: bool
+    ingress: str | None
+    hops_left: int | None
+
+
+@dataclass(frozen=True, slots=True)
 class SendResult:
     """One send result correlated by ``request_id``.
 
@@ -192,7 +222,13 @@ class ErrorEvent:
 
 
 ParsedBackendFrame = (
-    HelloInfo | RadioState | MessageEvent | SendResult | Goodbye | ErrorEvent
+    HelloInfo
+    | RadioState
+    | MessageEvent
+    | FileEvent
+    | SendResult
+    | Goodbye
+    | ErrorEvent
 )
 
 
@@ -219,6 +255,28 @@ def encode_send_public(request_id: str, text: str) -> str:
             "send_public line exceeds the backend stdin bound of "
             f"{MAX_STDIN_LINE_BYTES} bytes; refusing before submission"
         )
+    return line
+
+
+def encode_send_public_file(
+    request_id: str, *, filename: str | None, mime_type: str, data: bytes
+) -> str:
+    """Encode one bounded, self-contained file command."""
+    validate_file_metadata(filename, mime_type)
+    if not data or len(data) > PUBLIC_FILE_BYTES:
+        raise BitchatProtocolError("public file bytes are outside the supported range")
+    line = _encode(
+        {
+            "v": PROTOCOL_VERSION,
+            "type": "send_public_file",
+            "request_id": request_id,
+            "filename": filename,
+            "mime_type": mime_type,
+            "data_b64": base64.b64encode(data).decode("ascii"),
+        }
+    )
+    if len(line.encode("utf-8")) + 1 > MAX_FILE_STDIN_LINE_BYTES:
+        raise BitchatProtocolError("public file command exceeds the backend line limit")
     return line
 
 
@@ -303,10 +361,11 @@ def parse_line(line: str) -> ParsedBackendFrame:
             "backend frame has missing or unsupported protocol version"
         )
     frame_type = raw.get("type")
-    parsers = {
+    parsers: dict[str, Callable[[dict[str, Any]], ParsedBackendFrame]] = {
         "hello": _parse_hello,
         "radio_state": _parse_radio_state,
         "message": _parse_message,
+        "file": _parse_file,
         "send_result": _parse_send_result,
         "goodbye": _parse_goodbye,
         "error": _parse_error,
@@ -335,6 +394,9 @@ def _parse_hello(raw: dict[str, Any]) -> HelloInfo:
     protocol = raw.get("protocol")
     if not isinstance(protocol, int) or isinstance(protocol, bool):
         raise BitchatProtocolError("hello protocol must be an integer")
+    file_limit = raw.get("public_file_max_bytes")
+    if file_limit is not None and (type(file_limit) is not int or file_limit < 1):
+        raise BitchatProtocolError("hello public_file_max_bytes must be positive")
     return HelloInfo(
         protocol=protocol,
         app_version=_optional_str(raw.get("app_version")),
@@ -342,6 +404,9 @@ def _parse_hello(raw: dict[str, Any]) -> HelloInfo:
         nickname=_optional_str(nickname),
         identity_path=_optional_str(raw.get("identity")),
         advertise=_optional_bool(raw.get("advertise")),
+        public_file_max_bytes=(
+            min(file_limit, PUBLIC_FILE_BYTES) if file_limit else None
+        ),
     )
 
 
@@ -420,7 +485,10 @@ def _parse_send_result(raw: dict[str, Any]) -> SendResult:
     if key is not None and not isinstance(key, str):
         raise BitchatProtocolError("send_result key must be a string or null")
     links = _str_list(raw.get("links"))
-    if state == "sent_local" and (parse_message_key(key) is None or not any(links)):
+    if state == "sent_local" and (
+        (parse_message_key(key) is None and parse_file_key(key) is None)
+        or not any(links)
+    ):
         raise BitchatProtocolError(
             "sent_local requires a native message key and at least one link"
         )
@@ -436,6 +504,87 @@ def _parse_send_result(raw: dict[str, Any]) -> SendResult:
         key=key,
         links=links,
         links_per_frame=links_per_frame,
+    )
+
+
+def validate_file_metadata(
+    filename: object, mime_type: object
+) -> tuple[str | None, str]:
+    if filename is not None:
+        if (
+            not isinstance(filename, str)
+            or not filename.strip()
+            or filename in (".", "..")
+            or any(c in filename for c in ("/", "\\"))
+        ):
+            raise BitchatProtocolError("file filename must be a safe basename")
+        try:
+            too_long = len(filename.encode("utf-8")) > 255
+        except UnicodeEncodeError as exc:
+            raise BitchatProtocolError("file filename is not valid UTF-8") from exc
+        if too_long or any(ord(c) < 32 or 127 <= ord(c) < 160 for c in filename):
+            raise BitchatProtocolError("file filename is invalid")
+    if (
+        not isinstance(mime_type, str)
+        or len(mime_type) > 127
+        or "/" not in mime_type
+        or any(not 33 <= ord(c) <= 126 for c in mime_type)
+    ):
+        raise BitchatProtocolError("file MIME type is invalid")
+    return filename, mime_type
+
+
+def _parse_file(raw: dict[str, Any]) -> FileEvent:
+    key = raw.get("key")
+    parsed = parse_file_key(key)
+    peer_id = raw.get("peer_id")
+    timestamp_ms = raw.get("timestamp_ms")
+    if (
+        not isinstance(key, str)
+        or parsed is None
+        or parsed.sender != peer_id
+        or type(timestamp_ms) is not int
+        or parsed.timestamp_ms != timestamp_ms
+        or raw.get("verified") is not True
+    ):
+        raise BitchatProtocolError(
+            "file requires verified sender and timestamp evidence"
+        )
+    provenance = raw.get("provenance")
+    if provenance not in MESSAGE_PROVENANCE_VALUES:
+        raise BitchatProtocolError("file provenance must be live or gossip")
+    kind = raw.get("kind")
+    if kind not in ("image", "audio", "file"):
+        raise BitchatProtocolError("file kind is unsupported")
+    filename, mime_type = validate_file_metadata(
+        raw.get("filename"), raw.get("mime_type")
+    )
+    encoded = raw.get("data_b64")
+    if (
+        not isinstance(encoded, str)
+        or len(encoded) > ((PUBLIC_FILE_BYTES + 2) // 3) * 4
+    ):
+        raise BitchatProtocolError("file payload exceeds the encoded byte limit")
+    try:
+        data = base64.b64decode(encoded, validate=True)
+    except (ValueError, binascii.Error) as exc:
+        raise BitchatProtocolError("file data is not base64") from exc
+    if not data or len(data) > PUBLIC_FILE_BYTES:
+        raise BitchatProtocolError("file payload is outside the byte limit")
+    hops = raw.get("hops_left")
+    return FileEvent(
+        key=key,
+        peer_id=peer_id,
+        display_name=_optional_str(raw.get("display_name")),
+        timestamp_ms=timestamp_ms,
+        kind=kind,
+        filename=filename,
+        mime_type=mime_type,
+        data=data,
+        provenance=provenance,
+        verified=True,
+        ingress=_optional_str(raw.get("ingress")),
+        hops_left=hops if type(hops) is int else None,
     )
 
 

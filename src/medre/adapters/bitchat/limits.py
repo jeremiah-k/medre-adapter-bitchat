@@ -19,7 +19,13 @@ MAX_STDIN_LINE_BYTES = 65536
 
 MAX_STDOUT_LINE_BYTES = 256 * 1024
 """Reader bound allowing a 32 KiB body at six JSON bytes per character
-plus its frame metadata."""
+plus its frame metadata, or a 96 KiB base64-encoded file."""
+
+PUBLIC_FILE_BYTES = 96 * 1024
+"""Maximum public file body accepted by this protocol implementation."""
+
+MAX_FILE_STDIN_LINE_BYTES = 256 * 1024
+"""Command line bound for the opt-in file extension."""
 
 PROTOCOL_VERSION = 1
 """Headless public-mesh protocol version this adapter implements."""
