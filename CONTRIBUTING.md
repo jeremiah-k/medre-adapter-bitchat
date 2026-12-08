@@ -1,13 +1,13 @@
 # Development
 
-## Backend pin
+## Backend
 
-The adapter drives the Witchat headless public-mesh backend as a local
-subprocess. The pinned, tested revision and its reproduction steps live
-in [docs/BACKEND.md](docs/BACKEND.md); report that revision with every
-adapter result that depends on the headless interface. The adapter
-performs no network fetches for the backend — the operator supplies the
-binary path through `backend_command`.
+The adapter drives the LitChat headless public-mesh backend as a local
+subprocess. The release binary, its checksum verification, and the
+qualification record live in [docs/BACKEND.md](docs/BACKEND.md); report
+the backend version with every adapter result that depends on the
+headless interface. The adapter performs no network fetches for the
+backend — the operator supplies the binary path through `backend_command`.
 
 ## Quality gate
 
@@ -42,12 +42,12 @@ python -m pytest -q
 To test an in-development Core checkout, install it editable into this same
 environment with `python -m pip install -e ../medre`.
 
-The `bitchat_real` marker tier spawns the pinned real binary with a
+The `bitchat_real` marker tier spawns the real backend binary with a
 radio-idle check first; it skips cleanly when the binary is absent or
 the controller is busy and is never required for green:
 
 ```bash
-BITCHAT_BACKEND_BIN=/absolute/path/to/witchat python -m pytest -m bitchat_real -v
+BITCHAT_BACKEND_BIN=/absolute/path/to/litchat python -m pytest -m bitchat_real -v
 ```
 
 Select service, soak and hardware tiers explicitly; a local default run

@@ -1,69 +1,72 @@
-# Witchat backend pin
+# LitChat backend
 
-The `bitchat` adapter drives one Witchat headless public-mesh backend
-subprocess (`witchat --headless-mesh`). Build the tested source and set
+The `bitchat` adapter drives one LitChat headless public-mesh backend
+subprocess (`litchat --headless-mesh`). Install the release binary and set
 `backend_command` in the adapter configuration.
 
-The backend source lives on the maintainer fork while the headless public-mesh
-work is in review upstream; nothing is merged into the upstream Witchat
-repository yet. Build the pinned fork revision below.
+## Install and configure
 
-## Tested revision
-
-[Witchat `f96e736`](https://github.com/jeremiah-k/witchat/tree/f96e7366ca0e3d4c94a65e8815796942cf7bacfc)
-passed two-way public text tests with the stock Android Bitchat app. A
-728-character phone message reassembled byte-for-byte and its signature
-was verified. Adapter tests using a real controller also exercised local
-send results and radio release with an idle radio.
-
-Use the full revision in qualification records.
-
-## Build and configure
-
-Build on a Linux host with BlueZ, the D-Bus development libraries and a
-Rust toolchain. The account running MEDRE needs permission to use the
-Bluetooth controller through BlueZ.
+LitChat 0.2.0 ships portable archives on its
+[release page](https://github.com/jeremiah-k/witchat/releases/tag/litchat-v0.2.0):
+`litchat-0.2.0-linux-x86_64.tar.gz` and `litchat-0.2.0-windows-x86_64.zip`,
+with `SHA256SUMS.txt` beside them. Each archive holds the binary, its
+`.sha256`, a provenance file, `LICENSE`, and `THIRD-PARTY-NOTICES.txt`.
+Verify the archive against `SHA256SUMS.txt` before running anything from
+it. On Linux, run these commands from the download directory:
 
 ```bash
-git clone https://github.com/jeremiah-k/witchat.git
-cd witchat
-git switch --detach f96e7366ca0e3d4c94a65e8815796942cf7bacfc
-cargo build --locked --release --bin witchat
+archive=litchat-0.2.0-linux-x86_64.tar.gz
+grep -F "  $archive" SHA256SUMS.txt | sha256sum --check - &&
+  mkdir litchat-0.2.0 &&
+  tar -xzf "$archive" -C litchat-0.2.0 &&
+  (cd litchat-0.2.0 && sha256sum --check litchat.sha256)
 ```
 
-Set the command in the Bitchat adapter block. Use the absolute location of
-the release binary as it appears to the MEDRE process.
+Place the binary where the MEDRE process can execute it and set the command
+in the Bitchat adapter block. Use the absolute location of the release
+binary as it appears to the MEDRE process.
 
 ```yaml
 connection_type: subprocess
-backend_command: [/opt/witchat/witchat, --headless-mesh]
+backend_command: [/opt/litchat/litchat, --headless-mesh]
 ```
 
 Add `--no-advertise` to run in central-only mode. Use
 `connection_type: fake` for the bundled test backend.
 
+The Linux archive requires x86-64 and glibc 2.39 or later. The account
+running MEDRE needs access to the Bluetooth controller through BlueZ. The
+[Linux notes](https://github.com/jeremiah-k/witchat/blob/litchat-v0.2.0/docs/LINUX.md)
+cover the setup. LitChat keeps its own data, logs, and radio lock and
+starts with a new node identity. Stop Witchat and other LitChat modes on
+the same Bluetooth controller before running the backend.
+
+## Qualification record
+
+[Witchat `f96e736`](https://github.com/jeremiah-k/witchat/tree/f96e7366ca0e3d4c94a65e8815796942cf7bacfc)
+passed two-way public text tests with the stock Android Bitchat app. A
+728-character phone message reassembled byte-for-byte and its signature
+was verified. Adapter tests using a real controller also exercised local
+send results and radio release with an idle radio. Hardware qualification
+for LitChat 0.2.0 is pending.
+
 ## Public files
 
-Use the tested revision above for public text. To try public files, build
-[Witchat `af47fa1`](https://github.com/jeremiah-k/witchat/tree/af47fa137f3c0e7ce8b58559d032cc91ba5e2c0c),
-the development snapshot that implements file negotiation. Stock-client
-file exchange and live Matrix-to-Bitchat delivery are pending qualification
-on this revision.
-
-From the cloned Witchat checkout:
-
-```bash
-git switch --detach af47fa137f3c0e7ce8b58559d032cc91ba5e2c0c
-cargo build --locked --release --bin witchat
-```
-
-Use the file-capable release binary in the adapter configuration:
+Public files require an adapter build that consumes the backend's negotiated
+file limit. The released 0.3.1 adapter relays public text. With a file-capable
+adapter build, add `--headless-public-files` to `backend_command`:
 
 ```yaml
 connection_type: subprocess
 backend_command:
-  [/opt/witchat/witchat, --headless-mesh, --headless-public-files]
+  [/opt/litchat/litchat, --headless-mesh, --headless-public-files]
 ```
+
+File negotiation was implemented on the Witchat development snapshot
+[Witchat `af47fa1`](https://github.com/jeremiah-k/witchat/tree/af47fa137f3c0e7ce8b58559d032cc91ba5e2c0c);
+LitChat 0.2.0 includes that implementation. Stock-client file exchange
+and live Matrix-to-Bitchat delivery are pending qualification on the
+LitChat release.
 
 The hello frame advertises the supported byte ceiling. Enable MEDRE's
 `attachments.enabled` to retain and deliver content. The public mesh can carry
@@ -78,13 +81,14 @@ uses the original safe filename and has no field for author captions.
 
 ## Contract source of truth
 
-The v1 newline-delimited JSON contract is documented in `docs/HEADLESS.md`
-at the selected backend revision. The file extension is documented only
-in the file-capable checkout above. The adapter's single wire-contract owner
+The v1 newline-delimited JSON contract is documented in
+[docs/HEADLESS.md](https://github.com/jeremiah-k/witchat/blob/litchat-v0.2.0/docs/HEADLESS.md)
+for LitChat 0.2.0, including the opt-in public file extension. The
+adapter's single wire-contract owner
 is `src/medre/adapters/bitchat/protocol.py`; `transport.py` owns the
 process lifecycle and owns cleanup even when process creation completes after
 the caller's stop deadline. It waits for command pipe capacity before writing
-a send and uses Witchat's result frames as admission and handoff evidence.
+a send and uses LitChat's result frames as admission and handoff evidence.
 The renderer accounts for both UTF-8 body size and JSON escaping. The
 send-result mapping lives in `adapter.py`:
 
