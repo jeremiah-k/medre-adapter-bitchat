@@ -41,7 +41,7 @@ Add `--no-advertise` to run in central-only mode. Use
 ## Public files
 
 Use the tested revision above for public text. To try public files, build
-[Witchat `925e3e8`](https://github.com/jeremiah-k/witchat/tree/925e3e86e1f5683b1e435c81f8b97af6e0522079),
+[Witchat `cde17f8`](https://github.com/jeremiah-k/witchat/tree/cde17f831e8bdae8771d998038cc5f0256cbe2b1),
 the development snapshot that implements file negotiation. Stock-client
 file exchange and live Matrix-to-Bitchat delivery are pending qualification
 on this revision.
@@ -49,7 +49,7 @@ on this revision.
 From the cloned Witchat checkout:
 
 ```bash
-git switch --detach 925e3e86e1f5683b1e435c81f8b97af6e0522079
+git switch --detach cde17f831e8bdae8771d998038cc5f0256cbe2b1
 cargo build --locked --release --bin witchat
 ```
 
@@ -57,7 +57,8 @@ Use the file-capable release binary in the adapter configuration:
 
 ```yaml
 connection_type: subprocess
-backend_command: [/opt/witchat/witchat, --headless-mesh, --headless-public-files]
+backend_command:
+  [/opt/witchat/witchat, --headless-mesh, --headless-public-files]
 ```
 
 The hello frame advertises the supported byte ceiling. Enable MEDRE's
