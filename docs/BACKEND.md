@@ -41,7 +41,7 @@ Add `--no-advertise` to run in central-only mode. Use
 ## Public files
 
 Use the tested revision above for public text. To try public files, build
-[Witchat `cde17f8`](https://github.com/jeremiah-k/witchat/tree/cde17f831e8bdae8771d998038cc5f0256cbe2b1),
+[Witchat `af47fa1`](https://github.com/jeremiah-k/witchat/tree/af47fa137f3c0e7ce8b58559d032cc91ba5e2c0c),
 the development snapshot that implements file negotiation. Stock-client
 file exchange and live Matrix-to-Bitchat delivery are pending qualification
 on this revision.
@@ -49,7 +49,7 @@ on this revision.
 From the cloned Witchat checkout:
 
 ```bash
-git switch --detach cde17f831e8bdae8771d998038cc5f0256cbe2b1
+git switch --detach af47fa137f3c0e7ce8b58559d032cc91ba5e2c0c
 cargo build --locked --release --bin witchat
 ```
 
