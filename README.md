@@ -1,18 +1,16 @@
 # MEDRE Bitchat adapter
 
 Bring nearby Bitchat users into a chat room or radio conversation through
-[MEDRE](https://github.com/jeremiah-k/medre). The adapter uses a local Witchat
+[MEDRE](https://github.com/jeremiah-k/medre). The adapter uses a local LitChat
 process to exchange text with phones in Bluetooth range. A route can carry
 messages between Bitchat's public `#mesh` and, for example, a Matrix room.
 
 ## Status: work in progress
 
-This adapter is a work in progress. It depends on the Witchat headless
-backend, whose public-mesh work is in review on the maintainer fork; nothing
-is merged into the upstream Witchat repository yet. The instructions below
-target the pinned fork revision and stay subject to change until that backend
-work lands. Do not rely on this adapter for an unattended bridge before the
-backend is merged and the adapter is requalified against the merged revision.
+LitChat provides the headless backend. The adapter's verified Bluetooth tests
+used a Witchat development build. Qualify the LitChat release on your
+controller and confirm receipt on a phone before relying on unattended
+operation.
 
 ## Set up a bridge
 
@@ -31,19 +29,24 @@ uv tool install medre
 medre adapters install bitchat
 ```
 
-Follow the [Witchat build instructions](docs/BACKEND.md#build-and-configure)
-for the tested backend revision.
+Download LitChat 0.2.0 from its
+[release page](https://github.com/jeremiah-k/witchat/releases/tag/litchat-v0.2.0)
+and verify the archive against `SHA256SUMS.txt`. The
+[LitChat docs](https://github.com/jeremiah-k/witchat/blob/litchat-v0.2.0/README.md)
+describe the package, and the
+[Linux notes](https://github.com/jeremiah-k/witchat/blob/litchat-v0.2.0/docs/LINUX.md)
+cover BlueZ and Bluetooth permissions.
 
 Prepare the other connection using its [transport setup guide](https://github.com/jeremiah-k/medre/blob/main/docs/ops/transport-setup/README.md).
 Add this connection under its existing `adapters` section in your private
-configuration. Use the absolute path to the Witchat binary.
+configuration. Use the absolute path to the LitChat binary.
 
 ```yaml
 adapters:
   bitchat:
     nearby:
       connection_type: subprocess
-      backend_command: [/opt/witchat/witchat, --headless-mesh]
+      backend_command: [/opt/litchat/litchat, --headless-mesh]
 ```
 
 Use the route builder to connect `nearby` and `#mesh` to the desired room,
@@ -63,9 +66,10 @@ for nearby peers to read.
 ## What to expect
 
 Messages forwarded into Bitchat are public to nearby mesh participants. Give
-the route only conversations you intend to share. The released adapter
-carries public text. Private messages, files, and internet relays are
-outside its scope.
+the route only conversations you intend to share. Public text works with the
+released adapter. Public files require an adapter build with negotiated file
+support and a backend started with the opt-in file flag. See the
+[backend guide](docs/BACKEND.md#public-files) for both prerequisites.
 
 MEDRE forwards live observations and uses the backend's native message
 key to identify repeats across restarts. The adapter filters its own echo
@@ -75,16 +79,17 @@ to confirm delivery.
 
 ## Backend
 
-Build the compatible [Witchat](https://github.com/BarefootJoey/witchat)
-backend from the revision in the [backend guide](docs/BACKEND.md).
-The adapter uses the binary you supply in `backend_command`. The guide
-also describes the protocol and stock Bitchat phone tests.
+Get the [LitChat](https://github.com/jeremiah-k/witchat/releases/tag/litchat-v0.2.0)
+0.2.0 release binary and place it at the path in `backend_command`. The
+[backend guide](docs/BACKEND.md) covers checksum verification and describes
+the protocol and stock Bitchat phone tests.
 
 ## Testing without hardware
 
 The default suite tests configuration, MEDRE routes, and the subprocess
 protocol with a deterministic fake backend. The opt-in `bitchat_real` tier
-exercises a separately built Witchat binary and an idle Bluetooth controller.
+exercises a separately installed LitChat binary and an idle Bluetooth
+controller.
 
 ## Development
 
