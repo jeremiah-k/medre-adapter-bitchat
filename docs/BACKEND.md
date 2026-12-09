@@ -53,8 +53,9 @@ for LitChat 0.2.0 is pending.
 ## Public files
 
 Public files require an adapter build that consumes the backend's negotiated
-file limit. The released 0.3.1 adapter relays public text. With a file-capable
-adapter build, add `--headless-public-files` to `backend_command`:
+file limit. Adapter releases from 0.3.2 relay public files; 0.3.1 relays
+public text only. With a file-capable adapter build, add
+`--headless-public-files` to `backend_command`:
 
 ```yaml
 connection_type: subprocess
