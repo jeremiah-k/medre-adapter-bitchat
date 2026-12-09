@@ -121,7 +121,7 @@ from medre.adapters.bitchat.protocol import (
 from medre.adapters.bitchat.transport import BitchatSubprocessTransport, SendCancelled
 from medre.config.adapters.bitchat import BitchatConfig
 
-_ADAPTER_VERSION = "0.3.1"
+_ADAPTER_VERSION = "0.3.2"
 
 _logger = logging.getLogger(__name__)
 
