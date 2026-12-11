@@ -14,7 +14,9 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 from dataclasses import replace
+from typing import Any
 from unittest.mock import AsyncMock, Mock
 
 import pytest
@@ -26,12 +28,16 @@ from medre.core.events.delivery import DeliveryAttemptProvenance
 from medre.core.rendering.renderer import RenderingResult
 from medre.core.storage.sqlite.storage import SQLiteStorage
 from medre_bitchat_tests.helpers.async_utils import wait_until
-from medre_bitchat_tests.helpers.backend_process import backend_argv
+from medre_bitchat_tests.helpers.backend_process import (
+    backend_argv,
+    make_message_payload,
+)
 from medre_bitchat_tests.helpers.running_adapter import running_adapter
 
 from medre.adapters.bitchat.adapter import BitchatAdapter
 from medre.adapters.bitchat.errors import BitchatConnectionError
-from medre.adapters.bitchat.protocol import MessageEvent, SendResult
+from medre.adapters.bitchat.packet_classifier import BitchatMessageGate
+from medre.adapters.bitchat.protocol import MessageEvent, SendResult, parse_line
 from medre.adapters.bitchat.transport import SendCancelled
 from medre.config.adapters.bitchat import BitchatConfig
 
@@ -82,6 +88,15 @@ def make_render(text: str, adapter_id: str = "b1") -> RenderingResult:
             source="live",
         ),
     )
+
+
+def wire_message_record(**kwargs: Any) -> str:
+    """One ``message`` wire record, as a backend would print it."""
+    record = dict(make_message_payload(**kwargs))
+    record["type"] = "message"
+    record["v"] = 1
+    record["hops_left"] = 7
+    return json.dumps(record)
 
 
 class TestLifecycle:
@@ -262,6 +277,63 @@ class TestIngressViaSimulate:
             )
             assert inbound_collector.events == []
             assert adapter.diagnostics()["malformed_key_ignored"] == 1
+
+    def test_authorship_evidence_separates_text_gate_decisions(self):
+        # Three parsed text records that differ only in the backend's
+        # authorship evidence: checked and passed relays, checked and failed
+        # is refused under its own reason, and no peer key to check against
+        # keeps the live-text rule.
+        decisions = {}
+        for verified, label in ((True, "passed"), (False, "failed"), (None, "absent")):
+            parsed = parse_line(
+                wire_message_record(text="gate evidence", verified=verified)
+            )
+            assert isinstance(parsed, MessageEvent)
+            decisions[label] = BitchatMessageGate().classify(parsed)
+        assert decisions["passed"].action == "relay"
+        assert decisions["failed"].action == "ignore"
+        assert decisions["failed"].reason == "authorship_failed"
+        assert decisions["absent"].action == "relay"
+
+    async def test_failed_authorship_text_ignored_before_dedup(
+        self, make_adapter_context, inbound_collector
+    ):
+        # A text event whose authorship check explicitly failed is refused
+        # before the dedup key is reserved, so the same native key delivered
+        # again with a passed check is still admitted.
+        async with running_adapter(make_adapter_context) as adapter:
+            failed = parse_line(
+                wire_message_record(text="failed check", verified=False)
+            )
+            assert isinstance(failed, MessageEvent)
+            await adapter.simulate_inbound(failed)
+            assert inbound_collector.events == []
+            diagnostics = adapter.diagnostics()
+            assert diagnostics["authorship_failures_ignored"] == 1
+            assert diagnostics["messages_relayed"] == 0
+            assert diagnostics["dedup_suppressed"] == 0
+
+            verified = parse_line(
+                wire_message_record(text="failed check", verified=True)
+            )
+            assert isinstance(verified, MessageEvent)
+            await adapter.simulate_inbound(verified)
+            assert len(inbound_collector.events) == 1
+            assert adapter.diagnostics()["dedup_suppressed"] == 0
+
+    async def test_unknown_authorship_text_still_relays(
+        self, make_adapter_context, inbound_collector
+    ):
+        # The backend had no verified peer key for the sender: the text is
+        # bridged and the attribution layer presents the backend's unknown
+        # verification, unchanged.
+        async with running_adapter(make_adapter_context) as adapter:
+            event = parse_line(wire_message_record(text="no peer key", verified=None))
+            assert isinstance(event, MessageEvent)
+            assert event.verified is None
+            await adapter.simulate_inbound(event)
+            assert len(inbound_collector.events) == 1
+            assert adapter.diagnostics()["authorship_failures_ignored"] == 0
 
 
 class TestSendMapping:
