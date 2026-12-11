@@ -32,11 +32,14 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import signal
+import sys
 from dataclasses import dataclass
 from typing import Awaitable, Callable
 
 from medre.adapters.bitchat import protocol
+from medre.adapters.bitchat.backend_environment import backend_environment
 from medre.adapters.bitchat.errors import (
     BitchatConnectionError,
     BitchatProtocolError,
@@ -237,6 +240,7 @@ class BitchatSubprocessTransport:
         try:
             self._process = await asyncio.create_subprocess_exec(
                 *self._command,
+                env=backend_environment(sys.platform, os.environ),
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.DEVNULL,
