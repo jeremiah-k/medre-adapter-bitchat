@@ -46,6 +46,18 @@ def _published_schema() -> dict:
     return schema
 
 
+def test_native_schema_gate_description_names_every_never_encoded_class():
+    gate = _published_schema()["$defs"]["BitchatEvent"]["properties"]["gate"]
+    for refused in (
+        "echo",
+        "gossip",
+        "failed-authorship",
+        "empty-text",
+        "malformed-key",
+    ):
+        assert refused in gate["description"], gate["description"]
+
+
 def test_codec_metadata_validates_against_published_schema():
     schema = _published_schema()
     text = MessageEvent(
