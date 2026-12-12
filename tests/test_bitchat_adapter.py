@@ -35,7 +35,7 @@ from medre_bitchat_tests.helpers.backend_process import (
 from medre_bitchat_tests.helpers.running_adapter import running_adapter
 
 from medre.adapters.bitchat.adapter import BitchatAdapter
-from medre.adapters.bitchat.errors import BitchatConnectionError
+from medre.adapters.bitchat.errors import BitchatConnectionError, BitchatProtocolError
 from medre.adapters.bitchat.packet_classifier import BitchatMessageGate
 from medre.adapters.bitchat.protocol import MessageEvent, SendResult, parse_line
 from medre.adapters.bitchat.transport import SendCancelled
@@ -334,6 +334,15 @@ class TestIngressViaSimulate:
             await adapter.simulate_inbound(event)
             assert len(inbound_collector.events) == 1
             assert adapter.diagnostics()["authorship_failures_ignored"] == 0
+
+    def test_non_boolean_verified_record_never_reaches_the_gate(self):
+        # A present verified value of another JSON type violates the record
+        # contract. The parser refuses the whole record the way it refuses a
+        # wrong-typed timestamp, so no gate decision can relay it with
+        # unknown attribution; the transport counts the refused line as a
+        # protocol error and keeps running.
+        with pytest.raises(BitchatProtocolError):
+            parse_line(wire_message_record(text="string evidence", verified="false"))
 
 
 class TestSendMapping:

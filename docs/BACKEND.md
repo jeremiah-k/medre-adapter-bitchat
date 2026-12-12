@@ -138,8 +138,10 @@ Public text follows the backend's authorship evidence: a text message whose
 deduplication, so the same key is still admitted if it arrives again with a
 passed check; a text message with `verified` absent (no verified peer key for
 the sender) is bridged and the attribution layer presents that unknown
-verification without turning it into a trust claim. Files keep requiring a
-passed check.
+verification without turning it into a trust claim. A present `verified` value
+of another JSON type violates the record contract: the parser refuses the
+whole record and the transport counts it as a protocol error, like any other
+malformed line. Files keep requiring a passed check.
 
 ### Cancellation and connection census
 

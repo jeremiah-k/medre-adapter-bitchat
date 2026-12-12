@@ -448,6 +448,9 @@ def _parse_message(raw: dict[str, Any]) -> MessageEvent:
     timestamp_ms = raw.get("timestamp_ms")
     if not isinstance(timestamp_ms, int) or isinstance(timestamp_ms, bool):
         raise BitchatProtocolError("message timestamp_ms must be an integer")
+    verified = raw.get("verified")
+    if verified is not None and not isinstance(verified, bool):
+        raise BitchatProtocolError("message verified must be a boolean or null")
     if not message_key_matches(key, peer_id, timestamp_ms):
         raise BitchatProtocolError("message key disagrees with its sender or timestamp")
     try:
@@ -461,7 +464,7 @@ def _parse_message(raw: dict[str, Any]) -> MessageEvent:
         timestamp_ms=timestamp_ms,
         text=text,
         provenance=str(provenance),
-        verified=_optional_bool(raw.get("verified"), allow_none=True),
+        verified=verified,
         ingress=_optional_str(raw.get("ingress")),
         hops_left=(
             raw.get("hops_left")

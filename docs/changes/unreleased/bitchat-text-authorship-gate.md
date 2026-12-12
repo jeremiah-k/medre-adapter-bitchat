@@ -12,7 +12,9 @@ the adapter diagnostics, and before the native key is reserved for
 deduplication: the same key arriving later with a passed check is still
 admitted. Text the backend could not check (`verified` absent, no verified
 peer key for the sender) keeps the existing behavior and is bridged with the
-unknown verification evidence presented by attribution. Public files keep
-requiring a passed check.
+unknown verification evidence presented by attribution. A record whose
+`verified` field carries another JSON type never reaches the gate: the parser
+refuses it as a malformed record and the transport counts it as a protocol
+error. Public files keep requiring a passed check.
 
 Own echo, gossip provenance, and the file rules keep their evaluation order.
