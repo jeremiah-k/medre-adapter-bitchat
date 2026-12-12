@@ -43,11 +43,12 @@ the same Bluetooth controller before running the backend.
 
 ### Backend process environment
 
-The backend child starts with an explicit environment, not the MEDRE
-process environment: on Linux and macOS it receives `PATH`, `HOME`,
-`USER`, `LOGNAME`, `LANG` and `LC_*`, `TMPDIR`, the XDG base
-directories, `XDG_RUNTIME_DIR`, and `DBUS_SESSION_BUS_ADDRESS`; on
-Windows it receives the system and profile variables (`SYSTEMROOT`,
+The backend child starts with an explicit environment. On Linux and macOS
+it receives `PATH`, `HOME`, `USER`, `LOGNAME`, `LANG`, `LC_ALL`, named POSIX
+and GNU locale categories, `TMPDIR`, the XDG base directories,
+`XDG_RUNTIME_DIR`, and `DBUS_SESSION_BUS_ADDRESS`. Other names starting
+with `LC_` stay in the parent. On Windows it receives the system and
+profile variables (`SYSTEMROOT`,
 `SYSTEMDRIVE`, `PATH`, `PATHEXT`, `TEMP`, `TMP`, `USERPROFILE`,
 `APPDATA`, `LOCALAPPDATA`). These keep BlueZ on the system bus, the
 session keyring, and the backend's own data directory (`$XDG_DATA_HOME`

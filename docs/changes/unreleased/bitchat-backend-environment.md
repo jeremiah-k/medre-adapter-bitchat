@@ -8,7 +8,7 @@ other configured transport reached the Bluetooth binary.
 
 The spawn path now builds the child's environment from a small
 allowlist: on Linux and macOS the session and data context (`PATH`,
-`HOME`, `USER`, `LOGNAME`, `LANG` and `LC_*`, `TMPDIR`, the XDG base
+`HOME`, `USER`, `LOGNAME`, `LANG`, named locale settings, `TMPDIR`, the XDG base
 directories, `XDG_RUNTIME_DIR`, `DBUS_SESSION_BUS_ADDRESS`); on Windows
 the system and profile variables. The list keeps BlueZ access, the
 session keyring, and the backend's own data directory working, and

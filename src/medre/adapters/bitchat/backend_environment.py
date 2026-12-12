@@ -9,7 +9,7 @@ hand every other configured transport's tokens to the Bluetooth binary.
 The allowlist is sized to what the backend records about itself:
 
 - Linux and macOS: ``PATH``, ``HOME``, ``USER``, ``LOGNAME``, ``LANG``
-  and ``LC_*``, ``TMPDIR``, the XDG base directories,
+  and named locale categories, ``TMPDIR``, the XDG base directories,
   ``XDG_RUNTIME_DIR``, ``DBUS_SESSION_BUS_ADDRESS``. The backend
   resolves its data directory and node identity from the environment:
   ``XDG_DATA_HOME`` if absolute, falling back to ``$HOME/.local/share``
@@ -41,6 +41,19 @@ _POSIX_KEYS = frozenset(
         "USER",
         "LOGNAME",
         "LANG",
+        "LC_ALL",
+        "LC_COLLATE",
+        "LC_CTYPE",
+        "LC_MESSAGES",
+        "LC_MONETARY",
+        "LC_NUMERIC",
+        "LC_TIME",
+        "LC_ADDRESS",
+        "LC_IDENTIFICATION",
+        "LC_MEASUREMENT",
+        "LC_NAME",
+        "LC_PAPER",
+        "LC_TELEPHONE",
         "TMPDIR",
         "XDG_CONFIG_HOME",
         "XDG_DATA_HOME",
@@ -73,22 +86,19 @@ def backend_environment(platform: str, parent: Mapping[str, str]) -> dict[str, s
     """Build the child's environment from *parent* for *platform*.
 
     *platform* is a :data:`sys.platform` string; ``win32`` selects the
-    Windows allowlist, every other value the POSIX allowlist. Locale
-    variables beyond ``LANG`` pass with the POSIX set through the
-    ``LC_*`` prefix.
+    Windows allowlist, every other value the POSIX allowlist. POSIX
+    names are case sensitive. Only known locale categories pass.
     """
     allowlist = _WINDOWS_KEYS if platform == "win32" else _POSIX_KEYS
     selected: dict[str, str] = {}
     for name, value in parent.items():
-        upper = name.upper()
-        if upper not in allowlist and not (
-            allowlist is _POSIX_KEYS and upper.startswith("LC_")
-        ):
+        key = name.upper() if platform == "win32" else name
+        if key not in allowlist:
             continue
         if (
-            upper.startswith(_SECRET_SHAPED_PREFIXES)
-            or upper.endswith(_SECRET_SHAPED_SUFFIXES)
-            or "PROXY" in upper
+            key.startswith(_SECRET_SHAPED_PREFIXES)
+            or key.endswith(_SECRET_SHAPED_SUFFIXES)
+            or "PROXY" in key
         ):
             continue
         selected[name] = value
