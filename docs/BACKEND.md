@@ -41,6 +41,22 @@ cover the setup. LitChat keeps its own data, logs, and radio lock and
 starts with a new node identity. Stop Witchat and other LitChat modes on
 the same Bluetooth controller before running the backend.
 
+### Backend process environment
+
+The backend child starts with an explicit environment. On Linux and macOS
+it receives `PATH`, `HOME`, `USER`, `LOGNAME`, `LANG`, `LC_ALL`, named POSIX
+and GNU locale categories, `TMPDIR`, the XDG base directories,
+`XDG_RUNTIME_DIR`, and `DBUS_SESSION_BUS_ADDRESS`. Other names starting
+with `LC_` stay in the parent. On Windows it receives the system and
+profile variables (`SYSTEMROOT`,
+`SYSTEMDRIVE`, `PATH`, `PATHEXT`, `TEMP`, `TMP`, `USERPROFILE`,
+`APPDATA`, `LOCALAPPDATA`). These keep BlueZ on the system bus, the
+session keyring, and the backend's own data directory (`$XDG_DATA_HOME`
+or `~/.local/share/litchat`) working. MEDRE's own settings and secrets
+are not passed: the adapter reads its configuration itself and never
+forwards environment names such as `MEDRE_ADAPTER__*` or credential
+variables to the backend.
+
 ## Qualification record
 
 [Witchat `f96e736`](https://github.com/jeremiah-k/witchat/tree/f96e7366ca0e3d4c94a65e8815796942cf7bacfc)
