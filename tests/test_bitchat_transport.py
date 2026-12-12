@@ -555,5 +555,8 @@ class TestChildEnvironment:
             "PYTHONPATH",
         ):
             assert sentinel not in names
-        assert {"PATH", "HOME", "XDG_DATA_HOME"} <= names
+        if sys.platform == "win32":
+            assert {"PATH", "SYSTEMROOT"} <= names
+        else:
+            assert {"PATH", "HOME", "XDG_DATA_HOME"} <= names
         _assert_no_secret_shaped_names(names)
