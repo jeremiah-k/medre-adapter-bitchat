@@ -12,16 +12,34 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import sys
+from pathlib import Path
 
 import pytest
 from medre_bitchat_tests.helpers.async_utils import wait_until
 from medre_bitchat_tests.helpers.backend_process import FakeBackendProcess
 
+from medre.adapters.bitchat.backend_environment import backend_environment
 from medre.adapters.bitchat.errors import BitchatConnectionError, BitchatSendError
 from medre.adapters.bitchat.protocol import HelloInfo, RadioState, SendResult
 from medre.adapters.bitchat.transport import BitchatSubprocessTransport
 
 _logger = logging.getLogger("test.transport")
+
+_ENV_NAMES_PROBE = (
+    Path(__file__).parent / "medre_bitchat_tests" / "helpers" / "env_names_probe.py"
+)
+
+_SECRET_SHAPED_SUFFIXES = ("_TOKEN", "_SECRET", "_KEY", "_PASSWORD")
+_SECRET_SHAPED_PREFIXES = ("MEDRE_", "AWS_", "PYTHON")
+
+
+def _assert_no_secret_shaped_names(names: set[str]) -> None:
+    for name in names:
+        upper = name.upper()
+        assert not upper.startswith(_SECRET_SHAPED_PREFIXES)
+        assert not upper.endswith(_SECRET_SHAPED_SUFFIXES)
+        assert "PROXY" not in upper
 
 
 async def backend_write(transport: BitchatSubprocessTransport, payload: dict) -> None:
@@ -421,3 +439,128 @@ def test_cancelled_wait_retains_observed_terminal_fact(observed):
         assert "request" not in transport._pending
 
     asyncio.run(exercise())
+
+
+class TestChildEnvironment:
+    def _probe_names(self, command_platform: str, parent: dict[str, str]) -> set[str]:
+        env = backend_environment(command_platform, parent)
+        return set(env)
+
+    def test_posix_allowlist_keeps_session_and_data_context(self):
+        parent = {
+            "PATH": "/usr/bin",
+            "HOME": "/home/operator",
+            "USER": "operator",
+            "LOGNAME": "operator",
+            "LANG": "en_US.UTF-8",
+            "LC_ALL": "en_US.UTF-8",
+            "LC_CTYPE": "C",
+            "LC_PRIVATE_SETTING": "SENTINEL-NOT-A-SECRET",
+            "lc_all": "SENTINEL-NOT-A-SECRET",
+            "TMPDIR": "/tmp",
+            "XDG_DATA_HOME": "/xdg-data",
+            "XDG_CONFIG_HOME": "/xdg-config",
+            "XDG_STATE_HOME": "/xdg-state",
+            "XDG_CACHE_HOME": "/xdg-cache",
+            "XDG_RUNTIME_DIR": "/run/user/1000",
+            "DBUS_SESSION_BUS_ADDRESS": "unix:path=/run/user/1000/bus",
+            "MEDRE_ADAPTER__SESSION__MNEMONIC": "SENTINEL-NOT-A-SECRET",
+            "AWS_SECRET_ACCESS_KEY": "SENTINEL-NOT-A-SECRET",
+            "SESSION_TOKEN": "SENTINEL-NOT-A-SECRET",
+            "DATABASE_PASSWORD": "SENTINEL-NOT-A-SECRET",
+            "SIGNING_KEY": "SENTINEL-NOT-A-SECRET",
+            "HTTPS_PROXY": "SENTINEL-NOT-A-SECRET",
+            "PYTHONPATH": "/sentinel-not-a-secret",
+            "UNRELATED": "SENTINEL-NOT-A-SECRET",
+        }
+        for platform in ("linux", "darwin"):
+            env = self._probe_names(platform, parent)
+            assert env == {
+                "PATH",
+                "HOME",
+                "USER",
+                "LOGNAME",
+                "LANG",
+                "LC_ALL",
+                "LC_CTYPE",
+                "TMPDIR",
+                "XDG_DATA_HOME",
+                "XDG_CONFIG_HOME",
+                "XDG_STATE_HOME",
+                "XDG_CACHE_HOME",
+                "XDG_RUNTIME_DIR",
+                "DBUS_SESSION_BUS_ADDRESS",
+            }
+            _assert_no_secret_shaped_names(env)
+
+    def test_windows_allowlist_keeps_system_context(self):
+        parent = {
+            "SYSTEMROOT": r"C:\Windows",
+            "SYSTEMDRIVE": "C:",
+            "PATH": r"C:\Windows",
+            "PATHEXT": ".EXE",
+            "TEMP": r"C:\Temp",
+            "TMP": r"C:\Temp",
+            "USERPROFILE": r"C:\Users\operator",
+            "APPDATA": r"C:\Users\operator\AppData\Roaming",
+            "LOCALAPPDATA": r"C:\Users\operator\AppData\Local",
+            "HOME": "/home/operator",
+            "TMPDIR": "/tmp",
+            "MEDRE_ADAPTER__SESSION__MNEMONIC": "SENTINEL-NOT-A-SECRET",
+            "AWS_SECRET_ACCESS_KEY": "SENTINEL-NOT-A-SECRET",
+        }
+        env = self._probe_names("win32", parent)
+        assert env == {
+            "SYSTEMROOT",
+            "SYSTEMDRIVE",
+            "PATH",
+            "PATHEXT",
+            "TEMP",
+            "TMP",
+            "USERPROFILE",
+            "APPDATA",
+            "LOCALAPPDATA",
+        }
+        _assert_no_secret_shaped_names(env)
+
+    def test_absent_parent_names_stay_absent(self):
+        env = backend_environment("linux", {"PATH": "/usr/bin"})
+        assert set(env) == {"PATH"}
+
+    async def test_spawned_child_receives_explicit_environment_only(
+        self, tmp_path, monkeypatch
+    ):
+        # The backend child inherits the whole process environment today:
+        # MEDRE's documented way to carry runtime secrets is the
+        # environment, so every other transport's tokens reach the
+        # Bluetooth binary. The spawn path must hand the child an explicit
+        # small environment instead.
+        monkeypatch.setenv("MEDRE_ADAPTER__SESSION__MNEMONIC", "SENTINEL-NOT-A-SECRET")
+        monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "SENTINEL-NOT-A-SECRET")
+        monkeypatch.setenv("HTTPS_PROXY", "SENTINEL-NOT-A-SECRET")
+        monkeypatch.setenv("PYTHONPATH", "/sentinel-not-a-secret")
+        monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "xdg-data"))
+        names_file = tmp_path / "child-env-names.txt"
+        command = [sys.executable, "-I", str(_ENV_NAMES_PROBE), str(names_file)]
+        transport = BitchatSubprocessTransport(
+            command=command, logger=_logger, on_message=lambda event: None
+        )
+        await transport._spawn()
+        assert transport._process is not None
+        returncode = await transport._process.wait()
+        if transport._reader_task is not None:
+            await asyncio.shield(transport._reader_task)
+        assert returncode == 0
+        names = set(names_file.read_text(encoding="utf-8").split())
+        for sentinel in (
+            "MEDRE_ADAPTER__SESSION__MNEMONIC",
+            "AWS_SECRET_ACCESS_KEY",
+            "HTTPS_PROXY",
+            "PYTHONPATH",
+        ):
+            assert sentinel not in names
+        if sys.platform == "win32":
+            assert {"PATH", "SYSTEMROOT"} <= names
+        else:
+            assert {"PATH", "HOME", "XDG_DATA_HOME"} <= names
+        _assert_no_secret_shaped_names(names)
