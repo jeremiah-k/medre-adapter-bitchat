@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 
 import pytest
@@ -158,6 +159,44 @@ class TestMessage:
                     }
                 )
             )
+
+    def test_verified_absent_parses_as_unknown(self) -> None:
+        frame = parse_line(
+            json.dumps(
+                {
+                    "v": 1,
+                    "type": "message",
+                    "key": self._matching_key("abcd", 1700000000000, "x"),
+                    "peer_id": "abcd",
+                    "timestamp_ms": 1700000000000,
+                    "text": "x",
+                    "provenance": "live",
+                }
+            )
+        )
+        assert isinstance(frame, MessageEvent)
+        assert frame.verified is None
+
+    @pytest.mark.parametrize("wire_verified", ["false", 0])
+    def test_rejects_non_boolean_verified(self, wire_verified: object) -> None:
+        record = {
+            "v": 1,
+            "type": "message",
+            "key": self._matching_key("abcd", 1700000000000, "x"),
+            "peer_id": "abcd",
+            "timestamp_ms": 1700000000000,
+            "text": "x",
+            "provenance": "live",
+            "verified": wire_verified,
+        }
+        with pytest.raises(BitchatProtocolError) as excinfo:
+            parse_line(json.dumps(record))
+        assert "verified" in str(excinfo.value)
+
+    @staticmethod
+    def _matching_key(peer_id: str, timestamp_ms: int, text: str) -> str:
+        digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
+        return f"bitchat.pub.v1:{peer_id}:{timestamp_ms}:{digest}"
 
 
 class TestSendResult:

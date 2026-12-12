@@ -73,7 +73,10 @@ support and a backend started with the opt-in file flag. See the
 
 MEDRE forwards live observations and uses the backend's native message
 key to identify repeats across restarts. The adapter filters its own echo
-and skips messages replayed from mesh history. A completed local Bluetooth
+and skips messages replayed from mesh history. Public text whose
+authorship check failed on the backend is not bridged; text the backend
+could not check (no verified peer key for the sender) is bridged and
+carries the backend's unknown verification evidence. A completed local Bluetooth
 handoff means the frames crossed the local writer. Check the receiving app
 to confirm delivery.
 

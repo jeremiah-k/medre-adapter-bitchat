@@ -105,6 +105,7 @@ from medre.adapters.bitchat.event_shape import BITCHAT_NATIVE_SCHEMA_VERSION
 from medre.adapters.bitchat.feedback import TerminalFeedbackJournal
 from medre.adapters.bitchat.limits import PUBLIC_TEXT_BYTES
 from medre.adapters.bitchat.packet_classifier import (
+    REASON_AUTHORSHIP_FAILED,
     REASON_EMPTY_TEXT,
     REASON_GOSSIP,
     REASON_MALFORMED,
@@ -192,6 +193,7 @@ class BitchatAdapter(AdapterContract):
         self._messages_relayed: int = 0
         self._messages_gossip_ignored: int = 0
         self._own_echoes_suppressed: int = 0
+        self._authorship_failures_ignored: int = 0
         self._empty_text_ignored: int = 0
         self._malformed_key_ignored: int = 0
         self._inbound_published: int = 0
@@ -505,6 +507,7 @@ class BitchatAdapter(AdapterContract):
         self._messages_relayed = 0
         self._messages_gossip_ignored = 0
         self._own_echoes_suppressed = 0
+        self._authorship_failures_ignored = 0
         self._empty_text_ignored = 0
         self._malformed_key_ignored = 0
         self._inbound_published = 0
@@ -575,6 +578,8 @@ class BitchatAdapter(AdapterContract):
                 self._messages_gossip_ignored += 1
             elif classification.reason == REASON_OWN_ECHO:
                 self._own_echoes_suppressed += 1
+            elif classification.reason == REASON_AUTHORSHIP_FAILED:
+                self._authorship_failures_ignored += 1
             elif classification.reason == REASON_EMPTY_TEXT:
                 self._empty_text_ignored += 1
             elif classification.reason == REASON_MALFORMED:
@@ -1241,6 +1246,7 @@ class BitchatAdapter(AdapterContract):
             "messages_relayed": self._messages_relayed,
             "messages_gossip_ignored": self._messages_gossip_ignored,
             "own_echoes_suppressed": self._own_echoes_suppressed,
+            "authorship_failures_ignored": self._authorship_failures_ignored,
             "empty_text_ignored": self._empty_text_ignored,
             "malformed_key_ignored": self._malformed_key_ignored,
             "dedup_suppressed": self._dedup_suppressed,
