@@ -51,7 +51,7 @@
             "action": { "type": "string", "const": "relay" },
             "reason": { "type": "string", "const": "relay" }
           },
-          "description": "The ingress gate decision that admitted this message (echo, gossip, empty-text, and malformed-key events are never encoded)."
+          "description": "The ingress gate decision that admitted this message (echo, gossip, failed-authorship, empty-text, and malformed-key events are never encoded)."
         }
       }
     }

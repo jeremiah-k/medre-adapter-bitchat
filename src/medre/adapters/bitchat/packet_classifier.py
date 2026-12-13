@@ -1,6 +1,6 @@
 """Ingress gate for backend ``message`` events.
 
-The design handoff for this adapter names three forwarding rules the
+The design handoff for this adapter names the forwarding rules the
 adapter owns (the Witchat router keeps its own policy underneath):
 
 1. **Gossip-provenance messages are not forwarded by default.** A
@@ -14,8 +14,17 @@ adapter owns (the Witchat router keeps its own policy underneath):
    peer id equals the node identity reported on ``hello`` never enters
    the MEDRE pipeline, so a send cannot create an inbound event that a
    route would relay back out.
-3. **Only public text relays.** The headless interface emits public text
+3. **A failed authorship check refuses text.** A text ``message`` whose
+   ``verified`` is ``False`` carries the backend's explicit report that
+   its authorship check ran and failed for the sender; such an event is
+   ignored under its own reason and never reaches dedup or admission.
+   Files already require a passed check.
+4. **Only public text relays.** The headless interface emits public text
    only, and an empty body is not a text event.
+
+The per-event order is: own echo, gossip, the file rules (files require
+a passed check, nonempty bytes, and a well-formed key), then for text
+the authorship check, the empty-body check, and the key-shape check.
 
 The classifier is pure and content-free in its reasons: classification
 never inspects message bodies for policy beyond the empty-body check and
@@ -30,6 +39,7 @@ from medre.adapters.bitchat.identity import file_key_matches, message_key_matche
 from medre.adapters.bitchat.protocol import PROVENANCE_GOSSIP, FileEvent, MessageEvent
 
 __all__ = [
+    "REASON_AUTHORSHIP_FAILED",
     "REASON_EMPTY_TEXT",
     "REASON_GOSSIP",
     "REASON_MALFORMED",
@@ -42,6 +52,7 @@ __all__ = [
 REASON_RELAY = "relay"
 REASON_GOSSIP = "gossip_not_forwarded"
 REASON_OWN_ECHO = "own_echo"
+REASON_AUTHORSHIP_FAILED = "authorship_failed"
 REASON_EMPTY_TEXT = "empty_text"
 REASON_MALFORMED = "malformed_key"
 
@@ -89,7 +100,13 @@ class BitchatMessageGate:
         self._own_peer_id = peer_id
 
     def classify(self, event: MessageEvent | FileEvent) -> ClassificationResult:
-        """Return the gate decision for one backend message event."""
+        """Return the gate decision for one backend message event.
+
+        A text event with ``verified is None`` (the backend had no
+        verified peer key for the sender) relays: the attribution layer
+        presents the backend's unknown verification without turning it
+        into a trust claim.
+        """
         if self._own_peer_id is not None and event.peer_id == self._own_peer_id:
             return ClassificationResult(action="ignore", reason=REASON_OWN_ECHO)
         if event.provenance == PROVENANCE_GOSSIP:
@@ -102,6 +119,10 @@ class BitchatMessageGate:
             ):
                 return ClassificationResult(action="ignore", reason=REASON_MALFORMED)
             return ClassificationResult(action="relay", reason=REASON_RELAY)
+        if event.verified is False:
+            return ClassificationResult(
+                action="ignore", reason=REASON_AUTHORSHIP_FAILED
+            )
         if not event.text:
             return ClassificationResult(action="ignore", reason=REASON_EMPTY_TEXT)
         if not message_key_matches(event.key, event.peer_id, event.timestamp_ms):
