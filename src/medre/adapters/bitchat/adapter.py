@@ -228,6 +228,12 @@ class BitchatAdapter(AdapterContract):
         self._last_health: str | None = None
         self._health_lifecycle_epoch: int = 0
 
+        # Readiness logging state: the lifetime epoch and readiness value of
+        # the last radio_state report that logged at INFO. A new lifetime
+        # (bumped ``_health_lifecycle_epoch``) resets the state implicitly.
+        self._radio_log_epoch: int | None = None
+        self._radio_log_ready: bool | None = None
+
     # -- Capabilities and health --------------------------------------------
 
     @property
@@ -529,14 +535,37 @@ class BitchatAdapter(AdapterContract):
         self._gate.set_own_peer_id(hello.peer_id)
 
     def _on_radio_state(self, epoch: int, state: RadioState) -> None:
-        """Track honest radio readiness and refresh health reporting."""
+        """Track honest radio readiness and refresh health reporting.
+
+        The first readiness report of a lifetime and every readiness change
+        log at INFO; unchanged repeats log at DEBUG so the backend's
+        periodic ``radio_state`` heartbeats do not flood the operator log.
+        Every callback still refreshes native health for its own lifetime,
+        and a stale lifetime (epoch behind ``_health_lifecycle_epoch``)
+        neither logs nor refreshes.
+        """
         del state  # introspection reads the transport snapshot directly
+        if epoch != self._health_lifecycle_epoch:
+            return
+        ready = self._radio_ready()
+        first_or_changed = (
+            epoch != self._radio_log_epoch or ready != self._radio_log_ready
+        )
         if self.ctx is not None and self._started:
-            self.ctx.logger.info(
-                "BitchatAdapter %s: radio_state ready=%s",
-                self.adapter_id,
-                self._radio_ready(),
-            )
+            if first_or_changed:
+                self._radio_log_epoch = epoch
+                self._radio_log_ready = ready
+                self.ctx.logger.info(
+                    "BitchatAdapter %s: radio_state ready=%s",
+                    self.adapter_id,
+                    ready,
+                )
+            else:
+                self.ctx.logger.debug(
+                    "BitchatAdapter %s: radio_state ready=%s (unchanged)",
+                    self.adapter_id,
+                    ready,
+                )
         self._report_native_health(epoch)
 
     def _on_backend_exit(self, health_epoch: int) -> None:
