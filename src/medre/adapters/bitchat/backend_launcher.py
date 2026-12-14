@@ -8,7 +8,12 @@ If MEDRE dies, by crash or SIGKILL, the kernel delivers SIGTERM to the
 backend and a headless mesh cannot outlive its owner. The wrapper
 closes the startup race where the parent dies before the death signal
 is armed by verifying its parent is still the spawner, and refuses to
-exec otherwise. Every POSIX platform starts the child as a session and
+exec otherwise, stating the reason on stderr — which the transport
+inherits wherever this wrapper wraps the spawn, so a refusal is
+observable instead of a bare exit 1. Backend console stderr is still
+discarded after exec; only wrapper diagnostics inherit stderr.
+
+Every POSIX platform starts the child as a session and
 process-group leader so cleanup escalation can terminate the whole
 group.
 
@@ -50,7 +55,33 @@ if os.getppid() != expected_parent:
         file=sys.stderr,
     )
     raise SystemExit(1)
-os.execvp(backend[0], backend)
+# Keep a non-inheritable diagnostic descriptor through exec failure only.
+# Backend output must not bypass MEDRE's structured protocol/log boundary.
+try:
+    diagnostic = os.dup(2)
+except OSError:
+    diagnostic = None
+try:
+    fd = os.open(os.devnull, os.O_WRONLY)
+    try:
+        if fd == 2:
+            os.set_inheritable(2, True)
+        else:
+            os.dup2(fd, 2, inheritable=True)
+    finally:
+        if fd != 2:
+            os.close(fd)
+    os.execvp(backend[0], backend)
+except OSError as exc:
+    if diagnostic is not None:
+        try:
+            os.write(diagnostic, f"bitchat backend wrapper launch failed (errno={exc.errno})\\n".encode())
+        except OSError:
+            pass
+    raise SystemExit(1)
+finally:
+    if diagnostic is not None:
+        os.close(diagnostic)
 """
 
 
