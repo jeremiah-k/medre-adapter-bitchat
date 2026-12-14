@@ -5,7 +5,10 @@ spawns the configured argv, reads the v1 newline-delimited JSON contract
 from the child's stdout, writes commands to its stdin, correlates send
 results by ``request_id``, tracks radio state honestly, and shuts the
 child down with the ``shutdown`` command — awaiting ``goodbye`` with
-``radio_released`` rather than killing a radio owner.
+``radio_released`` rather than killing a radio owner. The child cannot
+outlive this process: on Linux it is spawned through a parent-death exec
+wrapper (:mod:`medre.adapters.bitchat.backend_launcher`), and every
+POSIX child leads its own process group for group-wide escalation.
 
 Ownership and bounds
 --------------------
@@ -26,6 +29,9 @@ Ownership and bounds
 - stdin/stdout carry protocol lines only; the backend's console logs go
   to stderr and are deliberately discarded here — honest failure reasons
   arrive through ``radio_state`` and ``goodbye`` on the protocol channel.
+- A backend exit the adapter did not command keeps a warning; a
+  commanded stop whose ``goodbye`` confirmation never arrived is
+  reported at info level, because the stop itself was intentional.
 """
 
 from __future__ import annotations
@@ -33,12 +39,13 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import shutil
 import signal
 import sys
 from dataclasses import dataclass
-from typing import Awaitable, Callable
+from typing import Any, Awaitable, Callable
 
-from medre.adapters.bitchat import protocol
+from medre.adapters.bitchat import backend_launcher, protocol
 from medre.adapters.bitchat.backend_environment import backend_environment
 from medre.adapters.bitchat.errors import (
     BitchatConnectionError,
@@ -139,6 +146,9 @@ class BitchatSubprocessTransport:
         self._started: bool = False
         self._admission_closed = False
         self._stop_task: asyncio.Task[None] | None = None
+        # Set when this cleanup commanded the backend's shutdown; an exit
+        # without it is unexpected and keeps its warning.
+        self._commanded_stop = False
 
         self._message_dispatch = asyncio.Event()
         self._messages_enabled = False
@@ -237,14 +247,38 @@ class BitchatSubprocessTransport:
             raise
 
     async def _spawn(self) -> None:
+        env = backend_environment(sys.platform, os.environ)
+        if backend_launcher.spawns_parent_death_wrapper():
+            # The wrapper execs the backend in its own process, so an
+            # unspawnable command arrives as an immediate child exit
+            # instead of a spawn error. Resolve the configured command up
+            # front against the child's own PATH to keep the permanent
+            # not-found refusal honest.
+            if shutil.which(self._command[0], path=env.get("PATH")) is None:
+                if os.path.exists(self._command[0]):
+                    raise BitchatConnectionError(
+                        "cannot spawn Witchat backend (PermissionError)",
+                        transient=False,
+                    )
+                raise BitchatConnectionError(
+                    "configured Witchat backend not found; "
+                    "build the pinned revision (see docs/BACKEND.md) or point "
+                    "backend_command at an existing binary",
+                    transient=False,
+                )
+        spawn_kwargs: dict[str, Any] = {
+            "env": env,
+            "stdin": asyncio.subprocess.PIPE,
+            "stdout": asyncio.subprocess.PIPE,
+            "stderr": asyncio.subprocess.DEVNULL,
+            "limit": MAX_STDOUT_LINE_BYTES,
+        }
+        if backend_launcher.child_leads_group():
+            spawn_kwargs["start_new_session"] = True
         try:
             self._process = await asyncio.create_subprocess_exec(
-                *self._command,
-                env=backend_environment(sys.platform, os.environ),
-                stdin=asyncio.subprocess.PIPE,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.DEVNULL,
-                limit=MAX_STDOUT_LINE_BYTES,
+                *backend_launcher.spawn_argv(self._command, parent_pid=os.getpid()),
+                **spawn_kwargs,
             )
         except FileNotFoundError as exc:
             raise BitchatConnectionError(
@@ -319,11 +353,13 @@ class BitchatSubprocessTransport:
         assert process is not None
         escalation_budget = min(0.5, timeout / 4)
         graceful = deadline - escalation_budget
-        interrupt = deadline - min(0.1, escalation_budget / 2)
+        interrupt = deadline - min(0.2, escalation_budget / 2)
+        terminate = deadline - min(0.1, escalation_budget / 4)
         if process.returncode is None:
             try:
                 async with asyncio.timeout_at(graceful):
                     if not self._goodbye_event.is_set() and process.stdin is not None:
+                        self._commanded_stop = True
                         process.stdin.write(
                             (protocol.encode_shutdown() + "\n").encode("utf-8")
                         )
@@ -336,20 +372,22 @@ class BitchatSubprocessTransport:
                     async with asyncio.timeout_at(interrupt):
                         await process.wait()
                 except (TimeoutError, OSError, ValueError):
+                    self._terminate_group(process)
                     try:
-                        process.kill()
-                    except ProcessLookupError:
-                        pass
-                    try:
-                        async with asyncio.timeout_at(deadline):
+                        async with asyncio.timeout_at(terminate):
                             await process.wait()
-                    except TimeoutError:
-                        self._logger.warning(
-                            "bitchat backend did not reap within the stop budget"
-                        )
-                        # A child created after the public deadline still
-                        # belongs to this cleanup task until it is reaped.
-                        await process.wait()
+                    except (TimeoutError, OSError, ValueError):
+                        self._kill_group(process)
+                        try:
+                            async with asyncio.timeout_at(deadline):
+                                await process.wait()
+                        except TimeoutError:
+                            self._logger.warning(
+                                "bitchat backend did not reap within the stop budget"
+                            )
+                            # A child created after the public deadline still
+                            # belongs to this cleanup task until it is reaped.
+                            await process.wait()
 
         if self._reader_task is not None:
             try:
@@ -359,10 +397,43 @@ class BitchatSubprocessTransport:
                 self._reader_task.cancel()
                 await asyncio.gather(self._reader_task, return_exceptions=True)
         self._started = False
-        if self._goodbye is None or not self._goodbye.radio_released:
-            self._logger.warning("bitchat backend exit has no confirmed radio release")
-        elif self._goodbye.os_held_links_known is not True:
-            self._logger.debug("bitchat backend OS connection census is incomplete")
+        if self._goodbye is not None and self._goodbye.radio_released:
+            if self._goodbye.os_held_links_known is not True:
+                self._logger.debug("bitchat backend OS connection census is incomplete")
+        elif self._commanded_stop:
+            # The adapter commanded this stop; its outcome is an honest
+            # observation, not a fault.
+            self._logger.info(
+                "bitchat backend stopped on command without a goodbye "
+                "radio-release confirmation"
+            )
+        else:
+            self._logger.warning(
+                "bitchat backend exited without the shutdown command; "
+                "radio release is unconfirmed"
+            )
+
+    def _terminate_group(self, process: asyncio.subprocess.Process) -> None:
+        """SIGTERM the backend's whole process group, where the OS allows."""
+        if not backend_launcher.child_leads_group():
+            return
+        try:
+            os.killpg(process.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+
+    def _kill_group(self, process: asyncio.subprocess.Process) -> None:
+        """SIGKILL the backend's whole process group, or the process alone."""
+        if backend_launcher.child_leads_group():
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        else:
+            try:
+                process.kill()
+            except ProcessLookupError:
+                pass
 
     def _fail_pending_sends(self) -> None:
         """Fail every unresolved send with an honest connection error."""

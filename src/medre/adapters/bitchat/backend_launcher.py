@@ -1,0 +1,78 @@
+"""Spawn argv adjustments that keep the backend from outliving MEDRE.
+
+Linux spawns the configured argv through a tiny exec wrapper: the
+wrapper arms the kernel's parent-death notification —
+``prctl(PR_SET_PDEATHSIG, SIGTERM)`` — and then execs the backend in
+the same process, so the PID the transport owns stays the backend's.
+If MEDRE dies, by crash or SIGKILL, the kernel delivers SIGTERM to the
+backend and a headless mesh cannot outlive its owner. The wrapper
+closes the startup race where the parent dies before the death signal
+is armed by verifying its parent is still the spawner, and refuses to
+exec otherwise. Every POSIX platform starts the child as a session and
+process-group leader so cleanup escalation can terminate the whole
+group.
+
+Windows has no ``prctl``: the wrapper is skipped there and the
+documented behavior is unchanged — a graceful stop still terminates and
+reaps the backend, while a SIGKILLed MEDRE can orphan it. That
+limitation is documented, not silent.
+"""
+
+from __future__ import annotations
+
+import sys
+
+__all__ = [
+    "child_leads_group",
+    "spawn_argv",
+    "spawns_parent_death_wrapper",
+]
+
+# Executed as `python -I -c <source> <expected-parent-pid> <backend argv...>`.
+# Stdlib only, nothing on stdout (the child's stdout is the protocol
+# channel), and it execs the backend in the same process so the PID the
+# transport owns survives.
+_WRAPPER_SOURCE = """\
+import ctypes, os, sys
+
+expected_parent = int(sys.argv[1])
+backend = sys.argv[2:]
+libc = ctypes.CDLL(None, use_errno=True)
+# PR_SET_PDEATHSIG=1 with SIGTERM=15: the kernel kills this process if
+# the parent thread that created it dies.
+if libc.prctl(1, 15) != 0:
+    print("bitchat backend wrapper cannot arm PR_SET_PDEATHSIG", file=sys.stderr)
+    raise SystemExit(1)
+if os.getppid() != expected_parent:
+    # The parent died before the death signal was armed.
+    print(
+        "bitchat backend wrapper parent died before the death signal was armed",
+        file=sys.stderr,
+    )
+    raise SystemExit(1)
+os.execvp(backend[0], backend)
+"""
+
+
+def spawns_parent_death_wrapper(platform: str = sys.platform) -> bool:
+    """Whether the backend is spawned through the PDEATHSIG exec wrapper."""
+    return platform == "linux"
+
+
+def child_leads_group(platform: str = sys.platform) -> bool:
+    """Whether the spawned backend becomes its own process-group leader."""
+    return platform != "win32"
+
+
+def spawn_argv(
+    command: list[str], parent_pid: int, platform: str = sys.platform
+) -> list[str]:
+    """The argv that spawns *command*, wrapped where the OS allows it.
+
+    The wrapper validates its parent against *parent_pid* before it
+    execs, so a parent that died mid-spawn cannot leave the backend
+    running under init.
+    """
+    if not spawns_parent_death_wrapper(platform):
+        return list(command)
+    return [sys.executable, "-I", "-c", _WRAPPER_SOURCE, str(parent_pid), *command]

@@ -28,6 +28,10 @@ Positional/flag configuration (never environment-dependent):
 ``--echo-sends``             after a ``sent_local`` result, echo the sent
                              text back as a ``message`` from the node's
                              own peer id (own-echo simulation)
+``--ignore-interrupt``       ignore SIGINT so tests can exercise the
+                             adapter's group-termination escalation
+``--ignore-shutdown``        ignore the ``shutdown`` command so tests can
+                             exercise a commanded stop without a goodbye
 
 Fake-only control frames on stdin (unknown to the real backend by
 design; the adapter never emits them):
@@ -54,6 +58,7 @@ import argparse
 import base64
 import hashlib
 import json
+import signal
 import sys
 import threading
 import time
@@ -95,6 +100,7 @@ class FakeBackend:
         send_state: str,
         send_delay_ms: int,
         echo_sends: bool,
+        ignore_shutdown: bool = False,
         public_files: bool = False,
         stdin: Any = sys.stdin,
         stdout: Any = sys.stdout,
@@ -106,6 +112,7 @@ class FakeBackend:
         self.send_state = send_state
         self.send_delay_ms = send_delay_ms
         self.echo_sends = echo_sends
+        self.ignore_shutdown = ignore_shutdown
         self.public_files = public_files
         self._stdin = stdin
         self._stdout = stdout
@@ -244,8 +251,9 @@ class FakeBackend:
         elif frame_type == "radio_state":
             self.emit_radio_state()
         elif frame_type == "shutdown":
-            self.emit_goodbye("requested", radio_released=True)
-            self.exit_code = 0
+            if not self.ignore_shutdown:
+                self.emit_goodbye("requested", radio_released=True)
+                self.exit_code = 0
         elif frame_type == "fake_emit":
             self.handle_fake_emit(raw)
         elif frame_type == "fake_radio_state":
@@ -510,11 +518,23 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
         action="store_true",
         help="echo sent_local text back as a message from the node itself",
     )
+    parser.add_argument(
+        "--ignore-interrupt",
+        action="store_true",
+        help="ignore SIGINT so tests can exercise group termination",
+    )
+    parser.add_argument(
+        "--ignore-shutdown",
+        action="store_true",
+        help="ignore the shutdown command so tests can exercise escalation",
+    )
     return parser.parse_args(argv)
 
 
 def main(argv: list[str] | None = None) -> int:
     args = _parse_args(argv)
+    if args.ignore_interrupt:
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
     backend = FakeBackend(
         peer_id=args.peer_id,
         nickname=args.nickname,
@@ -523,6 +543,7 @@ def main(argv: list[str] | None = None) -> int:
         send_state=args.send_state,
         send_delay_ms=args.send_delay_ms,
         echo_sends=args.echo_sends,
+        ignore_shutdown=args.ignore_shutdown,
         public_files=args.headless_public_files,
     )
     return backend.run()

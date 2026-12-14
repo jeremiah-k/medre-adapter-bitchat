@@ -106,8 +106,16 @@ is `src/medre/adapters/bitchat/protocol.py`; `transport.py` owns the
 process lifecycle and owns cleanup even when process creation completes after
 the caller's stop deadline. It waits for command pipe capacity before writing
 a send and uses LitChat's result frames as admission and handoff evidence.
-The renderer accounts for both UTF-8 body size and JSON escaping. The
-send-result mapping lives in `adapter.py`:
+The backend cannot outlive MEDRE: on Linux it is spawned through a
+parent-death exec wrapper (`prctl(PR_SET_PDEATHSIG, SIGTERM)`), and every
+POSIX child leads its own process group, so cleanup escalates through
+SIGINT, a group-wide SIGTERM, and a group-wide SIGKILL. Windows has no
+`prctl`: a graceful stop still terminates and reaps the backend, but a
+SIGKILLed MEDRE can orphan it there. An exit the adapter did not command
+logs a warning; a commanded stop whose `goodbye` `radio_released`
+confirmation never arrived logs at info, because the stop itself was
+intentional. The renderer accounts for both UTF-8 body size and JSON
+escaping. The send-result mapping lives in `adapter.py`:
 
 | Backend fact                                                                                         | Adapter behavior                                                                                        |
 | ---------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------- |

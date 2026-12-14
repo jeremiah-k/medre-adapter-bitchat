@@ -46,6 +46,10 @@ def backend_argv(**options: Any) -> list[str]:
         argv += ["--send-delay-ms", str(options.pop("send_delay_ms"))]
     if options.pop("echo_sends", False):
         argv += ["--echo-sends"]
+    if options.pop("ignore_interrupt", False):
+        argv += ["--ignore-interrupt"]
+    if options.pop("ignore_shutdown", False):
+        argv += ["--ignore-shutdown"]
     if options.pop("public_files", False):
         argv += ["--headless-public-files"]
     if options:
