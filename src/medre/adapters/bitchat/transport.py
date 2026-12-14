@@ -28,9 +28,14 @@ Ownership and bounds
 - Protocol-violating lines never crash the transport: they are counted,
   reported through ``on_protocol_error``, and the stream continues, the
   same way the backend refuses bad input with an ``error`` event.
-- stdin/stdout carry protocol lines only; the backend's console logs go
-  to stderr and are deliberately discarded here — honest failure reasons
-  arrive through ``radio_state`` and ``goodbye`` on the protocol channel.
+- stdin/stdout carry protocol lines only. Where no parent-death wrapper
+  wraps the spawn, the backend's console logs go to stderr and are
+  deliberately discarded — honest failure reasons arrive through
+  ``radio_state`` and ``goodbye`` on the protocol channel. Where the
+  wrapper wraps the spawn (Linux), the child inherits this process's
+  stderr so a wrapper refusal (for example ``prctl`` blocked by
+  hardened-container seccomp) states its reason there. The wrapper
+  redirects backend stderr before exec, preserving the console boundary.
 - A backend exit the adapter did not command keeps a warning; a
   commanded stop whose ``goodbye`` confirmation never arrived is
   reported at info level, because the stop itself was intentional.
@@ -67,6 +72,11 @@ from medre.adapters.bitchat.protocol import (
 )
 
 __all__ = ["BitchatSubprocessTransport", "SendCancelled"]
+
+# A pre-hello exit has usually been reaped by the time its EOF wakes
+# ``start``; this grace only covers a reap that lands late, so the
+# failure message reports the observed status instead of ``None``.
+_EXIT_REAP_GRACE_SECONDS = 1.0
 
 
 @dataclass(slots=True)
@@ -227,7 +237,26 @@ class BitchatSubprocessTransport:
                     raise asyncio.CancelledError("backend startup was stopped")
                 await self._hello_event.wait()
                 if self._hello is None:
-                    raise BitchatConnectionError("backend exited before hello")
+                    process = self._process
+                    assert process is not None
+                    # The reader observed EOF; the exit status can land
+                    # one reap after the EOF, so grant a brief grace and
+                    # report what actually happened. A bare exit code 1
+                    # cannot separate a wrapper refusal from an ordinary
+                    # early crash, so this failure stays transient — the
+                    # refusal reason rides the inherited stderr instead.
+                    try:
+                        async with asyncio.timeout(_EXIT_REAP_GRACE_SECONDS):
+                            await process.wait()
+                    except TimeoutError:
+                        pass
+                    if process.returncode is None:
+                        raise BitchatConnectionError(
+                            "backend handshake ended before hello (exit status unknown)"
+                        )
+                    raise BitchatConnectionError(
+                        f"backend exited before hello (exit={process.returncode})"
+                    )
                 if self._hello.protocol != PROTOCOL_VERSION:
                     raise BitchatConnectionError(
                         f"backend reports protocol version {self._hello.protocol}, "
@@ -250,7 +279,8 @@ class BitchatSubprocessTransport:
 
     async def _spawn(self) -> None:
         env = backend_environment(sys.platform, os.environ)
-        if backend_launcher.spawns_parent_death_wrapper():
+        wrapped = backend_launcher.spawns_parent_death_wrapper()
+        if wrapped:
             # The wrapper execs the backend in its own process, so an
             # unspawnable command arrives as an immediate child exit
             # instead of a spawn error. Resolve the configured command up
@@ -272,7 +302,13 @@ class BitchatSubprocessTransport:
             "env": env,
             "stdin": asyncio.subprocess.PIPE,
             "stdout": asyncio.subprocess.PIPE,
-            "stderr": asyncio.subprocess.DEVNULL,
+            # Where the wrapper wraps the spawn, the child inherits this
+            # process's stderr so a wrapper refusal — prctl blocked by
+            # hardened-container seccomp — states its reason instead of
+            # failing blind into an endless transient retry. Without the
+            # wrapper stderr is discarded at spawn; the wrapper redirects
+            # it before exec on Linux.
+            "stderr": None if wrapped else asyncio.subprocess.DEVNULL,
             "limit": MAX_STDOUT_LINE_BYTES,
         }
         if backend_launcher.child_leads_group():
