@@ -5,10 +5,12 @@ spawns the configured argv, reads the v1 newline-delimited JSON contract
 from the child's stdout, writes commands to its stdin, correlates send
 results by ``request_id``, tracks radio state honestly, and shuts the
 child down with the ``shutdown`` command — awaiting ``goodbye`` with
-``radio_released`` rather than killing a radio owner. The child cannot
-outlive this process: on Linux it is spawned through a parent-death exec
-wrapper (:mod:`medre.adapters.bitchat.backend_launcher`), and every
-POSIX child leads its own process group for group-wide escalation.
+``radio_released`` rather than killing a radio owner. On Linux the
+child is spawned through a parent-death exec wrapper
+(:mod:`medre.adapters.bitchat.backend_launcher`) so it cannot outlive
+this process; every POSIX child leads its own process group for
+group-wide escalation, and a graceful stop terminates and reaps the
+child on every platform.
 
 Ownership and bounds
 --------------------
@@ -359,11 +361,14 @@ class BitchatSubprocessTransport:
             try:
                 async with asyncio.timeout_at(graceful):
                     if not self._goodbye_event.is_set() and process.stdin is not None:
-                        self._commanded_stop = True
                         process.stdin.write(
                             (protocol.encode_shutdown() + "\n").encode("utf-8")
                         )
                         await process.stdin.drain()
+                        # Only a delivered shutdown command makes this
+                        # exit commanded; a write or drain that raised
+                        # means the backend was already going away.
+                        self._commanded_stop = True
                     await process.wait()
             except (TimeoutError, OSError):
                 self._logger.warning("bitchat backend did not exit; interrupting")

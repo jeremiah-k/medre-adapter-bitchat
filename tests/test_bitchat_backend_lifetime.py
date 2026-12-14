@@ -92,6 +92,41 @@ async def test_unexpected_exit_keeps_its_radio_release_warning(
     )
 
 
+async def test_backend_dying_before_the_shutdown_write_keeps_the_warning(
+    fake_backend, monkeypatch, caplog
+):
+    caplog.set_level(logging.INFO, logger="test.lifetime")
+    transport = _spawn_transport(fake_backend.argv)
+    await transport.start(startup_timeout=3)
+    assert transport._process is not None and transport._process.stdin is not None
+
+    def refused(data: bytes) -> None:
+        raise ConnectionResetError(104, "Connection reset by peer")
+
+    # The backend dies between the returncode check and the shutdown
+    # write, so the command is never delivered and the exit is unexpected.
+    monkeypatch.setattr(transport._process.stdin, "write", refused)
+    try:
+        await asyncio.wait_for(transport.stop(shutdown_timeout=1.0), timeout=4)
+        assert transport.returncode is not None
+        records = _records(caplog)
+        assert any(
+            level >= logging.WARNING
+            and "exited without the shutdown command" in message
+            for level, message in records
+        )
+        assert [
+            (level, message)
+            for level, message in records
+            if level == logging.INFO and "radio-release confirmation" in message
+        ] == []
+    finally:
+        process = transport._process
+        if process is not None and process.returncode is None:
+            process.kill()
+            await asyncio.wait_for(process.wait(), timeout=3)
+
+
 @pytest.mark.skipif(
     sys.platform == "win32", reason="process-group escalation is POSIX-only"
 )

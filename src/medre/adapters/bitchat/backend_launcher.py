@@ -1,6 +1,6 @@
 """Spawn argv adjustments that keep the backend from outliving MEDRE.
 
-Linux spawns the configured argv through a tiny exec wrapper: the
+Only Linux spawns the configured argv through a tiny exec wrapper: the
 wrapper arms the kernel's parent-death notification —
 ``prctl(PR_SET_PDEATHSIG, SIGTERM)`` — and then execs the backend in
 the same process, so the PID the transport owns stays the backend's.
@@ -12,10 +12,10 @@ exec otherwise. Every POSIX platform starts the child as a session and
 process-group leader so cleanup escalation can terminate the whole
 group.
 
-Windows has no ``prctl``: the wrapper is skipped there and the
-documented behavior is unchanged — a graceful stop still terminates and
-reaps the backend, while a SIGKILLed MEDRE can orphan it. That
-limitation is documented, not silent.
+macOS and Windows have no ``prctl``: the wrapper is skipped there, so a
+SIGKILLed MEDRE can orphan the backend on both platforms. A graceful
+stop still terminates and reaps the backend everywhere. That limitation
+is documented, not silent.
 """
 
 from __future__ import annotations
@@ -55,7 +55,10 @@ os.execvp(backend[0], backend)
 
 
 def spawns_parent_death_wrapper(platform: str = sys.platform) -> bool:
-    """Whether the backend is spawned through the PDEATHSIG exec wrapper."""
+    """Whether the backend is spawned through the PDEATHSIG exec wrapper.
+
+    Linux only; macOS and Windows spawn the backend directly.
+    """
     return platform == "linux"
 
 
