@@ -15,7 +15,9 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import logging
 from dataclasses import replace
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, Mock
 
@@ -37,7 +39,12 @@ from medre_bitchat_tests.helpers.running_adapter import running_adapter
 from medre.adapters.bitchat.adapter import BitchatAdapter
 from medre.adapters.bitchat.errors import BitchatConnectionError, BitchatProtocolError
 from medre.adapters.bitchat.packet_classifier import BitchatMessageGate
-from medre.adapters.bitchat.protocol import MessageEvent, SendResult, parse_line
+from medre.adapters.bitchat.protocol import (
+    MessageEvent,
+    RadioState,
+    SendResult,
+    parse_line,
+)
 from medre.adapters.bitchat.transport import SendCancelled
 from medre.config.adapters.bitchat import BitchatConfig
 
@@ -964,3 +971,146 @@ print(json.dumps(dict(v=1, type='goodbye', reason='requested', radio_released=Tr
         assert adapter.diagnostics()["radio_neighbors"] == 3
     finally:
         await adapter.stop()
+
+
+# ---------------------------------------------------------------------------
+# Periodic radio_state readiness logging (INFO on first/change, else DEBUG)
+# ---------------------------------------------------------------------------
+
+
+def _radio_state(ready: bool) -> RadioState:
+    return RadioState(
+        ready=ready,
+        reason=None if ready else "radio controller down",
+        advertising=None,
+        advertising_error=None,
+        links=2 if ready else 0,
+        link_ids=(),
+        neighbors=3 if ready else 0,
+        stats={},
+    )
+
+
+def _logging_adapter(self, make_adapter_context):
+    """A real started adapter over a stub transport with a refresh spy."""
+    config = BitchatConfig(
+        adapter_id="b1",
+        connection_type="subprocess",
+        backend_command=["/nonexistent/witchat/path", "--headless-mesh"],
+    )
+    adapter = BitchatAdapter(config)
+    adapter._started = True
+    adapter.ctx = make_adapter_context("b1")
+    adapter._transport = SimpleNamespace(
+        running=True,
+        radio_state=None,
+        owns_backend=False,
+        hello=None,
+    )
+    refreshes: list[int] = []
+    original = adapter._report_native_health
+
+    def _spy(epoch: int) -> None:
+        # Record only refreshes the real method would apply (its own guard
+        # skips stale lifetimes and stopped adapters).
+        if epoch == adapter._health_lifecycle_epoch and adapter._started:
+            refreshes.append(epoch)
+        original(epoch)
+
+    adapter._report_native_health = _spy  # type: ignore[method-assign]
+    return adapter, refreshes
+
+
+def _report(self, adapter, epoch: int, ready: bool) -> None:
+    adapter._transport.radio_state = _radio_state(ready)
+    adapter._on_radio_state(epoch, _radio_state(ready))
+
+
+class TestRadioStateReadinessLogging:
+    def test_first_report_logs_info_and_refreshes_health(
+        self, caplog, make_adapter_context
+    ) -> None:
+        adapter, refreshes = _logging_adapter(self, make_adapter_context)
+        with caplog.at_level(logging.DEBUG, logger="test.b1"):
+            _report(self, adapter, 0, ready=True)
+        infos = [r for r in caplog.records if r.levelno == logging.INFO]
+        assert len(infos) == 1
+        assert "radio_state ready=True" in infos[0].getMessage()
+        assert refreshes == [0]
+        assert adapter._last_health == "healthy"
+
+    def test_repeated_ready_true_degrades_to_debug_without_new_info(
+        self, caplog, make_adapter_context
+    ) -> None:
+        adapter, refreshes = _logging_adapter(self, make_adapter_context)
+        with caplog.at_level(logging.DEBUG, logger="test.b1"):
+            _report(self, adapter, 0, ready=True)
+            _report(self, adapter, 0, ready=True)
+            _report(self, adapter, 0, ready=True)
+        infos = [r for r in caplog.records if r.levelno == logging.INFO]
+        debugs = [r for r in caplog.records if r.levelno == logging.DEBUG]
+        assert len(infos) == 1
+        assert len(debugs) == 2
+        assert "(unchanged)" in debugs[-1].getMessage()
+        assert refreshes == [0, 0, 0]
+        assert adapter._last_health == "healthy"
+
+    def test_every_readiness_transition_logs_info(
+        self, caplog, make_adapter_context
+    ) -> None:
+        adapter, _refreshes = _logging_adapter(self, make_adapter_context)
+        with caplog.at_level(logging.DEBUG, logger="test.b1"):
+            _report(self, adapter, 0, ready=True)
+            _report(self, adapter, 0, ready=False)
+            _report(self, adapter, 0, ready=True)
+        infos = [r for r in caplog.records if r.levelno == logging.INFO]
+        assert [(m.getMessage().endswith("ready=True")) for m in infos] == [
+            True,
+            False,
+            True,
+        ]
+        assert adapter._last_health == "healthy"
+
+    def test_restart_resets_readiness_logging_per_lifecycle(
+        self, caplog, make_adapter_context
+    ) -> None:
+        adapter, refreshes = _logging_adapter(self, make_adapter_context)
+        with caplog.at_level(logging.DEBUG, logger="test.b1"):
+            _report(self, adapter, 0, ready=True)
+            # A real stop/start bumps the lifecycle epoch twice (stop, start);
+            # the new lifetime's first report logs INFO again without any
+            # explicit reset.
+            adapter._health_lifecycle_epoch += 2
+            _report(self, adapter, 2, ready=True)
+        infos = [r for r in caplog.records if r.levelno == logging.INFO]
+        assert len(infos) == 2
+        assert refreshes == [0, 2]
+        assert adapter._last_health == "healthy"
+
+    def test_stale_epoch_report_is_silently_ignored(
+        self, caplog, make_adapter_context
+    ) -> None:
+        adapter, refreshes = _logging_adapter(self, make_adapter_context)
+        with caplog.at_level(logging.DEBUG, logger="test.b1"):
+            _report(self, adapter, 0, ready=True)
+            # A bumped lifecycle epoch makes the lifetime-0 callback stale.
+            adapter._health_lifecycle_epoch += 1
+            adapter._transport.radio_state = _radio_state(ready=False)
+            adapter._on_radio_state(0, _radio_state(False))
+        assert [r.levelno for r in caplog.records] == [logging.INFO]
+        assert refreshes == [0]
+
+    def test_shutdown_lifecycle_stops_radio_logging(
+        self, caplog, make_adapter_context
+    ) -> None:
+        adapter, refreshes = _logging_adapter(self, make_adapter_context)
+        with caplog.at_level(logging.DEBUG, logger="test.b1"):
+            _report(self, adapter, 0, ready=True)
+            # _stop_backend bumps the epoch and clears _started; the new
+            # lifetime's callback must not log or refresh either.
+            adapter._health_lifecycle_epoch += 1
+            adapter._started = False
+            caplog.clear()
+            _report(self, adapter, 1, ready=True)
+        assert caplog.records == []
+        assert refreshes == [0]
