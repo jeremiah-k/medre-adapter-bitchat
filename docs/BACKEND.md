@@ -1,5 +1,12 @@
 # LitChat backend
 
+> **Temporary backend:** LitChat is a temporary fork of
+> [Witchat](https://github.com/BarefootJoey/witchat) used to expose the
+> headless interface this adapter needs. We are working to add native Witchat
+> support; see
+> [Exploring a Headless Interface for Witchat](https://github.com/BarefootJoey/witchat/discussions/10).
+> This guide will be updated for the native interface when it is available.
+
 The `bitchat` adapter drives one LitChat headless public-mesh backend
 subprocess (`litchat --headless-mesh`). Install the release binary and set
 `backend_command` in the adapter configuration.

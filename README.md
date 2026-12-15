@@ -7,10 +7,14 @@ messages between Bitchat's public `#mesh` and, for example, a Matrix room.
 
 ## Status: work in progress
 
-LitChat provides the headless backend. The adapter's verified Bluetooth tests
-used a Witchat development build. Qualify the LitChat release on your
-controller and confirm receipt on a phone before relying on unattended
-operation.
+LitChat provides the headless backend today. It is a temporary fork of
+[Witchat](https://github.com/BarefootJoey/witchat) maintained to expose the
+headless interface MEDRE needs while native Witchat support is developed;
+see [Exploring a Headless Interface for Witchat](https://github.com/BarefootJoey/witchat/discussions/10).
+The adapter is intended to move to native Witchat support once that interface
+is available. The adapter's verified Bluetooth tests used a Witchat development
+build. Qualify the LitChat release on your controller and confirm receipt on
+a phone before relying on unattended operation.
 
 ## Set up a bridge
 

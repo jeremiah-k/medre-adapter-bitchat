@@ -2,8 +2,12 @@
 
 ## Backend
 
-The adapter drives the LitChat headless public-mesh backend as a local
-subprocess. The release binary, its checksum verification, and the
+The adapter currently drives the LitChat headless public-mesh backend as a
+local subprocess. LitChat is a temporary fork of
+[Witchat](https://github.com/BarefootJoey/witchat) while native Witchat support
+is developed; see
+[Exploring a Headless Interface for Witchat](https://github.com/BarefootJoey/witchat/discussions/10).
+The release binary, its checksum verification, and the
 qualification record live in [docs/BACKEND.md](docs/BACKEND.md); report
 the backend version with every adapter result that depends on the
 headless interface. The adapter performs no network fetches for the
