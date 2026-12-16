@@ -185,3 +185,5 @@ propagating cancellation. A crash before the checkpoint commits can still
 lose that observation. The optional version-1 `os_held_links_known` field describes
 the completeness of the scoped OS observation, separately from local
 `radio_released`; absent values are unknown.
+
+For the physical Android lane, see [LitChat Android qualification](ANDROID-QUALIFICATION.md).
