@@ -33,7 +33,7 @@ def adapter_spec() -> AdapterSpec:
         ),
         registration.NativeSetupField(
             "relay_prefix",
-            "Relay prefix template (blank prepends nothing)",
+            "Relay prefix template (blank keeps the renderer attribution)",
             required=False,
         ),
     )
