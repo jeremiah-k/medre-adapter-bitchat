@@ -18,20 +18,20 @@ a phone before relying on unattended operation.
 
 ## Set up a bridge
 
-Use a Linux host with BlueZ, a Bluetooth controller, and Python 3.11 or later.
-Install MEDRE, `medre-adapter-bitchat`, and your other adapter into one Python
-environment:
-
-```bash
-python -m pip install medre medre-adapter-bitchat
-```
-
-Or with [uv](https://docs.astral.sh/uv/getting-started/installation/):
+Use a Linux host with BlueZ and a Bluetooth controller. MEDRE and this adapter
+run on Python 3.11 or later. Install MEDRE as a persistent tool and add the
+adapters the bridge needs through MEDRE's own package commands; the core
+[package management](https://github.com/jeremiah-k/medre/blob/main/docs/ops/package-management.md)
+guide covers the alternatives:
 
 ```bash
 uv tool install medre
 medre adapters install bitchat
 ```
+
+Install the adapter for the other side of the bridge the same way (for example
+`medre adapters install matrix`) and prepare that connection using its own
+[transport setup guide](https://github.com/jeremiah-k/medre/blob/main/docs/ops/transport-setup/README.md).
 
 Download LitChat 0.2.0 from its
 [release page](https://github.com/jeremiah-k/witchat/releases/tag/litchat-v0.2.0)
@@ -41,9 +41,63 @@ describe the package, and the
 [Linux notes](https://github.com/jeremiah-k/witchat/blob/litchat-v0.2.0/docs/LINUX.md)
 cover BlueZ and Bluetooth permissions.
 
-Prepare the other connection using its [transport setup guide](https://github.com/jeremiah-k/medre/blob/main/docs/ops/transport-setup/README.md).
-Add this connection under its existing `adapters` section in your private
-configuration. Use the absolute path to the LitChat binary.
+Draft the bitchat connection with the guided form before building routes. The
+command prompts for the fields this adapter declares, validates the answers
+through the adapter's real configuration model, and writes a new private YAML
+file with owner-only permissions. It never contacts the Bluetooth controller,
+an account, or a server, and it needs an interactive terminal:
+
+```bash
+medre config native --transport bitchat --adapter-id nearby \
+  --output connections.yaml
+```
+
+The prompts, in order:
+
+- **Backend selection**: choose `subprocess` to run the LitChat binary.
+  `fake` selects the bundled deterministic test backend used by the suite.
+- **Public mesh room**: the adapter serves exactly one room; Bitchat's public
+  room is `#mesh`.
+- **Witchat argv**: enter the backend command as a JSON array with the
+  absolute path to the LitChat binary, for example
+  `["/opt/litchat/litchat", "--headless-mesh"]`.
+- **Relay prefix**: press Enter to keep the renderer-composed cross-transport
+  attribution.
+
+A bridge needs two enabled connections, and the route builder refuses a file
+that holds only one. The guided command always writes a new file and never
+edits one in place, so add the second connection by rerunning it for that
+adapter's transport, passing the existing file with `--config`, and giving a
+fresh `--output` path — existing entries are preserved and the merged result
+lands in the new file:
+
+```bash
+medre config native --transport SECOND --adapter-id SECOND_ID \
+  --config connections.yaml --output connections-2.yaml
+```
+
+If that adapter declares no native form, or you prefer hand-authored YAML,
+write its connection block into the file yourself; the adapter's transport
+setup guide documents its fields. The core
+[guided configuration](https://github.com/jeremiah-k/medre/blob/main/docs/ops/guided-configuration.md)
+page describes the full offline flow, including adapters that document a
+manual setup journey instead of a form.
+
+Use the route builder to connect `nearby` and `#mesh` to the desired room,
+chat, or channel on the other adapter, then validate and run against the file
+holding both connections:
+
+```sh
+medre config bridge --config connections-2.yaml --output bridge.yaml
+medre config check --config bridge.yaml
+medre routes plan --config bridge.yaml
+medre run --config bridge.yaml
+```
+
+As a manual alternative — for scripts or reviewed templates without an
+interactive terminal — write the adapter block into your private
+configuration yourself. Use the absolute path to the LitChat binary;
+`channel` defaults to `#mesh`:
 
 ```yaml
 adapters:
@@ -51,16 +105,6 @@ adapters:
     nearby:
       connection_type: subprocess
       backend_command: [/opt/litchat/litchat, --headless-mesh]
-```
-
-Use the route builder to connect `nearby` and `#mesh` to the desired room,
-chat, or channel on the other adapter.
-
-```sh
-medre config bridge --config connections.yaml --output bridge.yaml
-medre config check --config bridge.yaml
-medre routes plan --config bridge.yaml
-medre run --config bridge.yaml
 ```
 
 Send a short test message each way and check the receiving app. The adapter
