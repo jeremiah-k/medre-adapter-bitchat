@@ -4,6 +4,8 @@ Bring nearby Bitchat users into a chat room or radio conversation through
 [MEDRE](https://github.com/jeremiah-k/medre). The adapter uses a local LitChat
 process to exchange text with phones in Bluetooth range. A route can carry
 messages between Bitchat's public `#mesh` and, for example, a Matrix room.
+Ready-made bridge configurations for common pairings live in
+[examples/README.md](examples/README.md).
 
 ## Status: work in progress
 
