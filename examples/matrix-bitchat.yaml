@@ -1,0 +1,27 @@
+runtime:
+  name: matrix-bitchat
+
+storage:
+  backend: sqlite
+
+adapters:
+  matrix:
+    matrix_bridge:
+      homeserver: "https://matrix.example.org"
+      user_id: "@medre:example.org"
+      room_allowlist: ["!room:example.org"]
+      encryption_mode: plaintext
+  bitchat:
+    nearby:
+      connection_type: subprocess
+      backend_command: [/opt/litchat/litchat, --headless-mesh]
+
+routes:
+  matrix_bitchat:
+    source_adapters: [matrix_bridge]
+    dest_adapters: [nearby]
+    source_channel: "!room:example.org"
+    dest_channel: "#mesh"
+    directionality: bidirectional
+    policy:
+      allowed_event_types: [message.created, message.text]
