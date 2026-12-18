@@ -50,19 +50,21 @@ the same Bluetooth controller before running the backend.
 
 ### Backend process environment
 
-The backend child starts with an explicit environment. On Linux and macOS
-it receives `PATH`, `HOME`, `USER`, `LOGNAME`, `LANG`, `LC_ALL`, named POSIX
-and GNU locale categories, `TMPDIR`, the XDG base directories,
-`XDG_RUNTIME_DIR`, and `DBUS_SESSION_BUS_ADDRESS`. Other names starting
-with `LC_` stay in the parent. On Windows it receives the system and
-profile variables (`SYSTEMROOT`,
-`SYSTEMDRIVE`, `PATH`, `PATHEXT`, `TEMP`, `TMP`, `USERPROFILE`,
-`APPDATA`, `LOCALAPPDATA`). These keep BlueZ on the system bus, the
-session keyring, and the backend's own data directory (`$XDG_DATA_HOME`
-or `~/.local/share/litchat`) working. MEDRE's own settings and secrets
-are not passed: the adapter reads its configuration itself and never
-forwards environment names such as `MEDRE_ADAPTER__*` or credential
-variables to the backend.
+The backend child starts with an explicit environment.
+
+- On Linux and macOS it receives `PATH`, `HOME`, `USER`, `LOGNAME`, `LANG`,
+  `LC_ALL`, named POSIX and GNU locale categories, `TMPDIR`, the XDG base
+  directories, `XDG_RUNTIME_DIR`, and `DBUS_SESSION_BUS_ADDRESS`. Other names
+  starting with `LC_` stay in the parent.
+- On Windows it receives the system and profile variables (`SYSTEMROOT`,
+  `SYSTEMDRIVE`, `PATH`, `PATHEXT`, `TEMP`, `TMP`, `USERPROFILE`, `APPDATA`,
+  `LOCALAPPDATA`).
+- These keep BlueZ on the system bus, the session keyring, and the backend's
+  own data directory (`$XDG_DATA_HOME` or `~/.local/share/litchat`) working.
+
+MEDRE's own settings and secrets are not passed: the adapter reads its
+configuration itself and never forwards environment names such as
+`MEDRE_ADAPTER__*` or credential variables to the backend.
 
 ## Qualification record
 
@@ -108,23 +110,25 @@ uses the original safe filename and has no field for author captions.
 The v1 newline-delimited JSON contract is documented in
 [docs/HEADLESS.md](https://github.com/jeremiah-k/witchat/blob/litchat-v0.2.0/docs/HEADLESS.md)
 for LitChat 0.2.0, including the opt-in public file extension. The
-adapter's single wire-contract owner
-is `src/medre/adapters/bitchat/protocol.py`; `transport.py` owns the
-process lifecycle and owns cleanup even when process creation completes after
-the caller's stop deadline. It waits for command pipe capacity before writing
-a send and uses LitChat's result frames as admission and handoff evidence.
-Only Linux guarantees the backend cannot outlive MEDRE: there it is
-spawned through a parent-death exec wrapper
-(`prctl(PR_SET_PDEATHSIG, SIGTERM)`). Every POSIX child leads its own
-process group, so cleanup escalates through SIGINT, a group-wide
-SIGTERM, and a group-wide SIGKILL, and a graceful stop terminates and
-reaps the backend on every platform. macOS and Windows have no
-`prctl`: a SIGKILLed MEDRE can orphan the backend there. An exit the
-adapter did not command
-logs a warning; a commanded stop whose `goodbye` `radio_released`
-confirmation never arrived logs at info, because the stop itself was
-intentional. The renderer accounts for both UTF-8 body size and JSON
-escaping. The send-result mapping lives in `adapter.py`:
+adapter's single wire-contract owner is
+`src/medre/adapters/bitchat/protocol.py`; `transport.py` owns the process
+lifecycle and owns cleanup even when process creation completes after the
+caller's stop deadline. It waits for command pipe capacity before writing a
+send and uses LitChat's result frames as admission and handoff evidence.
+
+Only Linux guarantees the backend cannot outlive MEDRE: there it is spawned
+through a parent-death exec wrapper (`prctl(PR_SET_PDEATHSIG, SIGTERM)`).
+Every POSIX child leads its own process group, so cleanup escalates through
+SIGINT, a group-wide SIGTERM, and a group-wide SIGKILL, and a graceful stop
+terminates and reaps the backend on every platform. macOS and Windows have no
+`prctl`: a SIGKILLed MEDRE can orphan the backend there.
+
+An exit the adapter did not command logs a warning; a commanded stop whose
+`goodbye` `radio_released` confirmation never arrived logs at info, because
+the stop itself was intentional. The renderer accounts for both UTF-8 body
+size and JSON escaping.
+
+The send-result mapping lives in `adapter.py`:
 
 | Backend fact                                                                                         | Adapter behavior                                                                                        |
 | ---------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------- |
@@ -143,21 +147,30 @@ escaping. The send-result mapping lives in `adapter.py`:
 | `send_result` `queued` only at the deliver budget                                                    | deferred contract with attempt provenance, terminal fact via `report_delivery_feedback`                 |
 | `goodbye` `radio_released`                                                                           | local ownership released, with OS link census reported separately                                       |
 
-Delivery requires a MEDRE attempt identity and feedback sink before submission.
-`sends_deferred_finalized` counts only feedback with a confirmed MEDRE commit.
-Guarded rejections and unconfirmed writes have separate counters. When MEDRE
-provides checkpoint storage, the adapter persists deferred and cancelled sends'
-terminal evidence before reporting it. It retries explicitly unconfirmed
-feedback during operation and after restart. The journal holds up to 64 sends
-or retained outcomes. At capacity, the adapter refuses further submissions
-until space is available. A pending outcome for the same outbox item also
-blocks another native submission. A legacy MEDRE sink can return without an
-acknowledgement. The adapter preserves that callback contract without counting
-the result as a confirmed commit. Feedback never triggers a BLE send. On shutdown, the journal attempts a final
-checkpoint within the remaining stop budget, without waiting for feedback
-reporting. If that checkpoint cannot settle, the same adapter instance retains
-ownership and refuses to replace the journal on restart until it is safe to do
-so. An unavailable checkpoint store still leaves a process-crash window.
+Delivery requires a MEDRE attempt identity and feedback sink before
+submission. `sends_deferred_finalized` counts only feedback with a confirmed
+MEDRE commit. Guarded rejections and unconfirmed writes have separate
+counters.
+
+When MEDRE provides checkpoint storage, the adapter persists deferred and
+cancelled sends' terminal evidence before reporting it. It retries explicitly
+unconfirmed feedback during operation and after restart.
+
+The journal holds up to 64 sends or retained outcomes. At capacity, the
+adapter refuses further submissions until space is available. A pending
+outcome for the same outbox item also blocks another native submission.
+
+A legacy MEDRE sink can return without an acknowledgement. The adapter
+preserves that callback contract without counting the result as a confirmed
+commit.
+
+Feedback never triggers a BLE send.
+
+On shutdown, the journal attempts a final checkpoint within the remaining
+stop budget, without waiting for feedback reporting. If that checkpoint
+cannot settle, the same adapter instance retains ownership and refuses to
+replace the journal on restart until it is safe to do so. An unavailable
+checkpoint store still leaves a process-crash window.
 
 Bitchat Android 2.2.0 applies a default per-sender public message budget of
 1,200 characters that refills at 20 characters per second. Allow the budget to
@@ -165,16 +178,19 @@ refill between long messages and verify the text on the phone as well as the
 local handoff result. [Android spam filter defaults](https://github.com/permissionlesstech/bitchat-android/blob/v2.2.0/app/src/main/java/com/bitchat/android/spam/SpamFilterConfig.kt)
 
 The message key's sender and timestamp must agree with the corresponding
-message fields before the adapter uses the key for attribution or deduplication.
+message fields before the adapter uses the key for attribution or
+deduplication.
+
 Public text follows the backend's authorship evidence: a text message whose
 `verified` is `false` is refused before the native key is reserved for
 deduplication, so the same key is still admitted if it arrives again with a
 passed check; a text message with `verified` absent (no verified peer key for
 the sender) is bridged and the attribution layer presents that unknown
-verification without turning it into a trust claim. A present `verified` value
-of another JSON type violates the record contract: the parser refuses the
-whole record and the transport counts it as a protocol error, like any other
-malformed line. Files keep requiring a passed check.
+verification without turning it into a trust claim.
+
+A present `verified` value of another JSON type violates the record contract:
+the parser refuses the whole record and the transport counts it as a protocol
+error, like any other malformed line. Files keep requiring a passed check.
 
 ### Cancellation and connection census
 
