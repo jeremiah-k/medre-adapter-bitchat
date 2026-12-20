@@ -564,3 +564,60 @@ class TestChildEnvironment:
         else:
             assert {"PATH", "HOME", "XDG_DATA_HOME"} <= names
         _assert_no_secret_shaped_names(names)
+
+
+async def test_concurrent_sends_follow_one_submission_order(fake_backend_factory):
+    """Concurrent sends reach the backend in one deterministic wire order.
+
+    The transport serializes every submission — encode, stdin drain, the
+    ``before_submit`` hook, and the frame write — under one lock held for
+    the whole critical section. A sender parked inside its hook therefore
+    holds the section: later senders queue behind it in arrival order and
+    cannot pass it, whatever their own hooks do. The fake backend reads
+    stdin lines sequentially and echoes each admitted send back, so the
+    echo order records the wire order exactly.
+    """
+    process = await fake_backend_factory(echo_sends=True)
+    try:
+        echoes: list = []
+        gates = [asyncio.Event() for _ in range(3)]
+        transport = BitchatSubprocessTransport(
+            command=process.argv,
+            logger=_logger,
+            on_message=lambda event: echoes.append(event),
+        )
+        await transport.start(startup_timeout=5.0)
+        try:
+
+            async def send(index: int) -> SendResult:
+                request_id = await transport.send_public(
+                    f"m{index}", before_submit=gates[index].wait
+                )
+                return await transport.wait_send(request_id, timeout=5.0)
+
+            # All three tasks start in one fixed order; the first enters
+            # the critical section and parks in its hook, the rest queue
+            # on the submission lock behind it.
+            sends = [asyncio.create_task(send(index)) for index in range(3)]
+            await wait_until(
+                lambda: transport._stdin_lock.locked() and not echoes,
+                timeout=3.0,
+            )
+            # The parked holder has not registered yet, and the queued
+            # senders must not have registered either: while one sender
+            # holds the critical section, no other frame may reach the
+            # pending table or the wire.
+            assert not transport._pending
+            # Release the parked hooks in a scrambled order. The wire
+            # order must stay the critical-section order, not the order
+            # in which the hooks were released.
+            for index in (1, 2, 0):
+                gates[index].set()
+            results = await asyncio.gather(*sends)
+            assert [result.state for result in results] == ["sent_local"] * 3
+            assert len({result.key for result in results}) == 3
+            assert [event.text for event in echoes] == ["m0", "m1", "m2"]
+        finally:
+            await transport.stop(shutdown_timeout=3.0)
+    finally:
+        await process.aclose()
