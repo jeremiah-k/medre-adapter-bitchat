@@ -75,8 +75,10 @@ jobs:
           git show --format= --check HEAD
       - name: Install locked core test environment
         run: uv sync --project .core --locked --extra dev
-      - name: Install SDK-free provider
-        run: uv pip install --python .core/.venv/bin/python --no-deps -e .
+      - name: Install SDK-free provider and verify the selected core
+        run: |
+          uv pip install --python .core/.venv/bin/python --no-deps -e .
+          uv pip check --python .core/.venv/bin/python
       - name: Run offline adapter tests
         run: .core/.venv/bin/python -m pytest -q -ra --cov=medre.adapters.bitchat --cov-branch --cov-report=xml:coverage-fake.xml --junitxml=junit-fake.xml
       - name: Prove fake routing through the installed CLI
