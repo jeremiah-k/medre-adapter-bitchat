@@ -47,9 +47,9 @@ from medre.core.rendering.text import TextRenderer
 from medre.core.routing import Route, Router, RouteSource, RouteTarget
 from medre.core.storage.sqlite.storage import SQLiteStorage
 
-from medre.adapters.fakes.bitchat import FakeBitchatAdapter
 from medre.adapters.bitchat.adapter import BitchatAdapter
 from medre.adapters.bitchat.renderer import BitchatRenderer
+from medre.adapters.fakes.bitchat import FakeBitchatAdapter
 from medre.config.adapters.bitchat import BitchatConfig
 
 REAL_ADAPTER_ID = "bitchat-pin-real"
