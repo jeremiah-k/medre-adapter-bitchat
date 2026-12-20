@@ -1,32 +1,38 @@
 name: Adapter tests
-
 on:
   push:
     branches: [main]
   pull_request:
-
+  workflow_dispatch:
+    inputs:
+      core_ref: # checkov:skip=CKV_GHA_7:manual qualification pin; only collaborators with write access can trigger workflow_dispatch
+        description: MEDRE revision (defaults to MEDRE_CORE_REF variable or main)
+        type: string
 permissions:
   contents: read
-
 jobs:
-  check:
+  core-plan:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 5
+    outputs:
+      sha: ${{ steps.snapshot.outputs.sha }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          repository: jeremiah-k/medre
+          ref: ${{ inputs.core_ref || vars.MEDRE_CORE_REF || 'main' }}
+          path: .core
           persist-credentials: false
-      - name: Cache Trunk tools
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.cache/trunk
-          key: trunk-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.trunk/trunk.yaml', '.trunk/trunk') }}
-      - name: Check project quality and whitespace
+      - name: Snapshot core revision
+        id: snapshot
         run: |
-          .trunk/trunk check --all --no-fix --ci
-          git show --format= --check HEAD
+          core_sha=$(git -C .core rev-parse --verify 'HEAD^{commit}')
+          [[ "$core_sha" =~ ^[0-9a-f]{40}$ ]]
+          echo "sha=$core_sha" >> "$GITHUB_OUTPUT"
+          echo "Resolved MEDRE core: $core_sha" >> "$GITHUB_STEP_SUMMARY"
 
   test:
+    needs: core-plan
     runs-on: ubuntu-latest
     timeout-minutes: 15
     strategy:
@@ -37,10 +43,66 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          repository: jeremiah-k/medre
+          ref: ${{ needs.core-plan.outputs.sha }}
+          path: .core
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version-file: .core/.tool-versions
           python-version: ${{ matrix.python }}
-      - name: Install adapter and test dependencies
-        run: python -m pip install '.[test]'
+          enable-cache: true
+          cache-dependency-glob: |
+            .core/uv.lock
+            pyproject.toml
+      - name: Record the qualified revision pair
+        run: |
+          core_sha=$(git -C .core rev-parse HEAD)
+          adapter_sha=$(git rev-parse HEAD)
+          echo "Core: ${core_sha}; adapter: ${adapter_sha}" >> "$GITHUB_STEP_SUMMARY"
+      - name: Cache Trunk tools
+        if: matrix.python == '3.13'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/trunk
+          key: trunk-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.trunk/trunk.yaml', '.trunk/trunk') }}
+      - name: Check project quality and whitespace
+        if: matrix.python == '3.13'
+        run: |
+          .trunk/trunk check --all --no-fix --ci
+          git show --format= --check HEAD
+      - name: Install locked core test environment
+        run: uv sync --project .core --locked --extra dev
+      - name: Install SDK-free provider
+        run: uv pip install --python .core/.venv/bin/python --no-deps -e .
       - name: Run offline adapter tests
-        run: python -m pytest -q -ra
+        run: .core/.venv/bin/python -m pytest -q -ra --cov=medre.adapters.bitchat --cov-branch --cov-report=xml:coverage-fake.xml --junitxml=junit-fake.xml
+      - name: Prove fake routing through the installed CLI
+        env:
+          MEDRE_HOME: ${{ runner.temp }}/bitchat-smoke-state
+        run: |
+          .core/.venv/bin/python -m medre config sample > .core/bitchat-smoke.yaml
+          .core/.venv/bin/python -m medre smoke --config .core/bitchat-smoke.yaml --json
+      - name: Build and inspect the installed wheel
+        if: matrix.python == '3.13'
+        run: |
+          .core/.venv/bin/python -m build --wheel
+          uv pip install --python .core/.venv/bin/python --no-deps --force-reinstall dist/*.whl
+          .core/.venv/bin/python -I -c "from importlib.metadata import distribution; s = next(e for e in distribution('medre-adapter-bitchat').entry_points if e.group == 'medre.adapters').load()(); assert s.transport == 'bitchat'; assert s.config.load().__module__ == 'medre.config.adapters.bitchat'"
+      - name: Upload provider coverage
+        if: ${{ !cancelled() && matrix.python == '3.13' }}
+        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
+        with:
+          token: ${{ secrets.CODECOV_TOKEN }}
+          files: coverage-fake.xml
+          flags: fake
+          fail_ci_if_error: false
+      - name: Upload provider test results
+        if: ${{ !cancelled() && matrix.python == '3.13' }}
+        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
+        with:
+          token: ${{ secrets.CODECOV_TOKEN }}
+          files: junit-fake.xml
+          report_type: test_results
