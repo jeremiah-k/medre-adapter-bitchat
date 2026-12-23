@@ -112,6 +112,22 @@ adapters:
 Complete bridge templates for common pairings, including this exact block,
 live in [examples/README.md](examples/README.md).
 
+The remaining connection fields and their defaults:
+
+| Field                           | Default | Purpose                                                                                             |
+| ------------------------------- | ------- | --------------------------------------------------------------------------------------------------- |
+| `connection_type`               | `fake`  | `subprocess` runs the LitChat binary; `fake` runs the bundled deterministic test backend.           |
+| `backend_command`               | none    | LitChat argv; required in `subprocess` mode with the absolute path to the release binary.           |
+| `channel`                       | `#mesh` | The single public mesh room the adapter serves.                                                     |
+| `max_text_bytes`                | 32768   | Outbound text budget; the renderer truncates within it before the backend's 32 KiB bound.           |
+| `startup_timeout_seconds`       | 10.0    | Wait for the backend `hello` frame and the first radio state after spawn.                           |
+| `send_result_timeout_seconds`   | 10.0    | Wait for one terminal send result; expiry reports through MEDRE's deferred contract.                |
+| `shutdown_timeout_seconds`      | 5.0     | Wait for the backend `goodbye` radio release on shutdown.                                           |
+| `max_pending_ingress_callbacks` | 100     | Bound on inbound publication tasks; refused messages stay retryable.                                |
+| `origin_label`                  | empty   | Platform-neutral source label used by relay prefixes.                                               |
+| `relay_prefix`                  | unset   | Unset keeps renderer-composed attribution; empty disables it; any other value is a custom template. |
+| `identity`                      | unset   | Expected node nickname for operator display; never overrides the reported peer identity.            |
+
 Send a short test message each way and check the receiving app. The adapter
 connects to the public mesh in Bluetooth range. Use test messages suitable
 for nearby peers to read.
@@ -132,6 +148,29 @@ could not check (no verified peer key for the sender) is bridged and
 carries the backend's unknown verification evidence. A completed local Bluetooth
 handoff means the frames crossed the local writer. Check the receiving app
 to confirm delivery.
+
+## Troubleshooting
+
+- The backend exits immediately: run the archive `.sha256` check from the
+  [backend guide](docs/BACKEND.md#install-and-configure), give
+  `backend_command` the absolute path to the release binary, and confirm
+  the host meets the Linux archive requirements (x86-64, glibc 2.39 or
+  later).
+- Nothing arrives from the mesh: both peers must stay in Bluetooth range,
+  the account running MEDRE needs BlueZ access to the controller, and no
+  other LitChat or Witchat mode may hold the same radio; the
+  [Linux notes](https://github.com/jeremiah-k/witchat/blob/litchat-v0.2.0/docs/LINUX.md)
+  cover the permissions.
+- A specific text never bridges: text that failed the backend's authorship
+  check is dropped, and messages replayed from mesh history are skipped;
+  check the sender's phone to see whether the send left the device.
+- Long messages never arrive: Bitchat Android applies a default
+  1,200-character per-sender budget that refills at 20 characters per
+  second, so allow it to refill between long sends and verify the text on
+  the phone.
+- A backend process survives a crash: only Linux guarantees the backend
+  dies with MEDRE; on macOS and Windows a SIGKILLed MEDRE can orphan the
+  backend, so stop it manually.
 
 ## Backend
 
