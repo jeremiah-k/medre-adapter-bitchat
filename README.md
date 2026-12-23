@@ -164,10 +164,11 @@ to confirm delivery.
 - A specific text never bridges: text that failed the backend's authorship
   check is dropped, and messages replayed from mesh history are skipped;
   check the sender's phone to see whether the send left the device.
-- Long messages never arrive: Bitchat Android applies a default
-  1,200-character per-sender budget that refills at 20 characters per
-  second, so allow it to refill between long sends and verify the text on
-  the phone.
+- Long messages never arrive: Bitchat Android's per-sender filter hides any
+  single message above 1,200 code points, relay prefix included, no matter
+  how long the sender waits; the bucket refills at 20 code points per
+  second only between messages, so shorten or split the rendered text and
+  verify it on the phone.
 - A backend process survives a crash: only Linux guarantees the backend
   dies with MEDRE; on macOS and Windows a SIGKILLed MEDRE can orphan the
   backend, so stop it manually.

@@ -172,10 +172,13 @@ cannot settle, the same adapter instance retains ownership and refuses to
 replace the journal on restart until it is safe to do so. An unavailable
 checkpoint store still leaves a process-crash window.
 
-Bitchat Android 2.2.0 applies a default per-sender public message budget of
-1,200 characters that refills at 20 characters per second. Allow the budget to
-refill between long messages and verify the text on the phone as well as the
-local handoff result. [Android spam filter defaults](https://github.com/permissionlesstech/bitchat-android/blob/v2.2.0/app/src/main/java/com/bitchat/android/spam/SpamFilterConfig.kt)
+Bitchat Android 2.2.0 hides any single public message above 1,200 code points
+from one sender. The per-sender token bucket never holds more than its
+1,200-token capacity, so waiting does not admit an oversized message; the
+20-code-points-per-second refill only builds budget between messages. Split
+long texts across messages, counting the adapter's relay prefix toward the
+limit, and verify the text on the phone as well as the local handoff
+result. [Android spam filter defaults](https://github.com/permissionlesstech/bitchat-android/blob/v2.2.0/app/src/main/java/com/bitchat/android/spam/SpamFilterConfig.kt)
 
 The message key's sender and timestamp must agree with the corresponding
 message fields before the adapter uses the key for attribution or
