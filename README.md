@@ -109,6 +109,9 @@ adapters:
       backend_command: [/opt/litchat/litchat, --headless-mesh]
 ```
 
+Complete bridge templates for common pairings, including this exact block,
+live in [examples/README.md](examples/README.md).
+
 Send a short test message each way and check the receiving app. The adapter
 connects to the public mesh in Bluetooth range. Use test messages suitable
 for nearby peers to read.
