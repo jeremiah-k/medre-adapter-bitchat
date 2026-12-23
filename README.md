@@ -114,19 +114,19 @@ live in [examples/README.md](examples/README.md).
 
 The remaining connection fields and their defaults:
 
-| Field                           | Default | Purpose                                                                                             |
-| ------------------------------- | ------- | --------------------------------------------------------------------------------------------------- |
-| `connection_type`               | `fake`  | `subprocess` runs the LitChat binary; `fake` runs the bundled deterministic test backend.           |
-| `backend_command`               | none    | LitChat argv; required in `subprocess` mode with the absolute path to the release binary.           |
-| `channel`                       | `#mesh` | The single public mesh room the adapter serves.                                                     |
-| `max_text_bytes`                | 32768   | Outbound text budget; the renderer truncates within it before the backend's 32 KiB bound.           |
-| `startup_timeout_seconds`       | 10.0    | Wait for the backend `hello` frame and the first radio state after spawn.                           |
-| `send_result_timeout_seconds`   | 10.0    | Wait for one terminal send result; expiry reports through MEDRE's deferred contract.                |
-| `shutdown_timeout_seconds`      | 5.0     | Wait for the backend `goodbye` radio release on shutdown.                                           |
-| `max_pending_ingress_callbacks` | 100     | Bound on inbound publication tasks; refused messages stay retryable.                                |
-| `origin_label`                  | empty   | Platform-neutral source label used by relay prefixes.                                               |
-| `relay_prefix`                  | unset   | Unset keeps renderer-composed attribution; empty disables it; any other value is a custom template. |
-| `identity`                      | unset   | Expected node nickname for operator display; never overrides the reported peer identity.            |
+| Field                           | Default | Purpose                                                                                                                                                                                                                          |
+| ------------------------------- | ------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `connection_type`               | `fake`  | `subprocess` runs the LitChat binary; `fake` runs the bundled deterministic test backend.                                                                                                                                        |
+| `backend_command`               | none    | LitChat argv; required in `subprocess` mode with the absolute path to the release binary.                                                                                                                                        |
+| `channel`                       | `#mesh` | The single public mesh room the adapter serves.                                                                                                                                                                                  |
+| `max_text_bytes`                | 32768   | Outbound text budget; the renderer truncates within it before the backend's 32 KiB bound.                                                                                                                                        |
+| `startup_timeout_seconds`       | 10.0    | Wait for the backend `hello` frame and the first radio state after spawn.                                                                                                                                                        |
+| `send_result_timeout_seconds`   | 10.0    | Wait for one terminal send result; expiry raises a transient error before submission, a permanent error with unknown delivery state without queue admission, and MEDRE's deferred contract only for an acknowledged queued send. |
+| `shutdown_timeout_seconds`      | 5.0     | Wait for the backend `goodbye` radio release on shutdown.                                                                                                                                                                        |
+| `max_pending_ingress_callbacks` | 100     | Bound on inbound publication tasks; refused messages stay retryable.                                                                                                                                                             |
+| `origin_label`                  | empty   | Platform-neutral source label used by relay prefixes.                                                                                                                                                                            |
+| `relay_prefix`                  | unset   | Unset keeps renderer-composed attribution; empty disables it; any other value is a custom template.                                                                                                                              |
+| `identity`                      | unset   | Expected node nickname for operator display; never overrides the reported peer identity.                                                                                                                                         |
 
 Send a short test message each way and check the receiving app. The adapter
 connects to the public mesh in Bluetooth range. Use test messages suitable
